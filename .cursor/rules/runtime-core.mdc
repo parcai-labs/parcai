@@ -1,0 +1,12 @@
+---
+description: Universal project context, invariants, and state tracking from the Project Ledger
+globs: *
+alwaysApply: true
+---
+
+# Runtime Core Governance
+
+Before proposing architecture, modifying code, or executing tasks:
+1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`.
+2. **Invariants:** Strictly adhere to the "Locked Invariants" defined in `PROJECT_LEDGER.md` (e.g., client-side idempotency keys, LIFO saga rollbacks, ResourceAdapter SPI). Do not contradict settled ADRs.
+3. **Execution Priority:** When asked to implement or fix items without explicit direction, pull the top unblocked item from the "Immediate Backlog" in `PROJECT_LEDGER.md`.
