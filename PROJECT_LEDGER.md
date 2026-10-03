@@ -38,7 +38,7 @@
 ---
 
 ## 4. Immediate Backlog (MVP Sprint)
-- [ ] **SPI Core:** Implement `ResourceAdapter` trait in `src/adapter.rs` (`inject_idempotency_token`, `execute`, `verification_probe`, `register_compensation`) and the kernel dispatch path in `src/dispatch.rs`. *Revised 2026-10-02; awaiting owner sign-off.*
+- [x] **SPI Core (v1):** Implement `ResourceAdapter` trait in `src/adapter.rs` (`inject_idempotency_token`, `execute`, `verification_probe`, `register_compensation`) and the kernel dispatch path in `src/dispatch.rs`. *Owner signed off 2026-10-02. Planned amendments: Debt-005 (compensation timing), Debt-006 (adapter trust tiers), Debt-008 (capability declarations).*
 - [ ] **Action Hashing:** Implement in-flight semantic action hash ring in `src/hashing.rs`.
 - [ ] **Pre-Dispatch Policy:** Extend the kernel guard from token checks to policy: phase gating, approval/lease for operations adapters mark destructive, approval when no compensation is registrable, and throttling of repeated rejected calls. Rejections return to the harness as structured tool results.
 - [ ] **Reference Adapter:** Implement concrete `AwsResourceAdapter` in `src/adapters/aws.rs`.
@@ -99,8 +99,8 @@
 ### [2026-10-02] - Positioning & Open Design Items
 - **Positioning (vs. Temporal/Restate):** Durable execution, sagas, and event-history audit trails already exist there. Our differentiators: (1) sits under any harness without rewriting the agent; (2) adapters supply idempotency, probing, and compensation per provider operation, so actions the developer never anticipated are still safe; (3) the caller is treated as untrusted and can be gated, blocked, or killed. Lead the pitch with pre-dispatch damage prevention and the action-level audit trail; automatic compensation is the safety net.
 - **Recorded:** Tool-masking clarification (State Hygiene), Debt-006 through Debt-009, Pre-Dispatch Policy backlog item.
+- **Sign-off:** Owner signed off SPI Core as v1 (commit `e37b2c2`). Debt-005, Debt-006, and Debt-008 are expected to amend the trait; amendments follow the same review-then-sign-off process.
 - **Next Actions:**
-  1. Owner sign-off on SPI Core.
-  2. Implement in-flight semantic action hash ring in `src/hashing.rs`.
-  3. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
-  4. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
+  1. Implement in-flight semantic action hash ring in `src/hashing.rs`.
+  2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
+  3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
