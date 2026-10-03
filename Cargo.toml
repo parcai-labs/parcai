@@ -1,0 +1,14 @@
+[package]
+name = "agent-runtime"
+version = "0.1.0"
+edition = "2021"
+description = "OS-level agent runtime kernel: side-effect dispatch, recovery, and provider SPI"
+license = "MIT"
+
+[lib]
+name = "agent_runtime"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
