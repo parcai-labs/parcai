@@ -21,6 +21,8 @@
 - **ADR-002 (Provider Decoupling):** Implemented an SPI adapter contract (`ResourceAdapter`) modeled after Terraform provider lifecycles to isolate provider-specific API quirks from core runtime orchestration. Adapters own wire format and provider I/O; the kernel owns idempotency tokens, the pre-dispatch guard, and dispatch order.
 - **ADR-003 (Failure Benchmark Suite):** Standardized on `tests/failure_benchmark.rs` simulating 4 core failures: blind duplicate charges, lost connections/indeterminate states, uncompensated side-effects, and rate-limit storms. Vanilla harness comparison drivers (including Python) are clients of the kernel, not kernel code.
 - **ADR-004 (Kernel Language):** The runtime kernel is implemented in Rust (`agent-runtime` crate). Python (or other harness languages) is permitted only on the untrusted client side of ADR-001.
+- **ADR-005 (Step Log Storage):** The WAL is an append-only step log in SQLite (local) or Postgres (server). Each step is recorded as PENDING before dispatch and resolved to COMMITTED or FAILED. The step log doubles as the action-level audit trail, including attempts blocked by policy. (Adopted 2026-10-02 from the MVP Spec.)
+- **ADR-006 (Key Derivation):** Two hashes per action. The idempotency key is `hash(run_id + step_id + tool_name + canonical_json(args) + target_resource_urn)`, so a retry of the same step reuses its key and a deliberate repeat in a new step gets a new one. The in-flight action hash omits `step_id`, so an identical mutation re-issued in a new step is flagged as a likely duplicate (policy: Debt-010). Canonical JSON normalizes key order and whitespace only; detecting reworded duplicates is out of MVP scope. (Adopted 2026-10-02.)
 
 ---
 
@@ -29,20 +31,25 @@
 - **Debt-002:** Formalize the "Search-and-Destroy" tag probe contract when external provider state is indeterminate after dropped connections.
 - **Debt-003:** Progressive tool masking schema definition for multi-step agent DAGs.
 - **Debt-004:** Synthetic lease/lock fallbacks for legacy third-party APIs that do not support native idempotency tokens.
-- **Debt-005:** Compensation timing. Inverse payloads can need provider-assigned IDs (e.g. EC2 `InstanceId`) that only exist after dispatch, but registering only after dispatch leaves a crash window with an uncompensated side-effect. Candidate: register a pending handle keyed by `client_token` before dispatch, resolve its identity from the response or `ProbeResult.provider_state`. Must be settled before `AwsResourceAdapter`.
+- **Debt-005:** Compensation timing. Inverse payloads can need provider-assigned IDs (e.g. EC2 `InstanceId`) that only exist after dispatch, but registering only after dispatch leaves a crash window with an uncompensated side-effect. Candidate: register a pending handle keyed by `client_token` before dispatch, resolve its identity from the response or `ProbeResult.provider_state`. Must be settled before `AwsResourceAdapter`. The MVP Spec assumes this candidate ("crash-safe registration"); it remains a candidate until settled here.
 - **Debt-006:** Adapter trust tiers. `VerifiedEnvelope` proves the guard ran, not that an adapter sends what was verified, so trust follows authorship, not language. Planned split: **trusted** adapters (first-party or reviewed, in-process Rust) may send directly, which providers with request signing such as AWS need; **untrusted** adapters (community/customer, any language) run sandboxed (WASM or isolated process) with no network access, only build the request, and the runtime checks it (e.g., token present) and sends it. MVP ships the trusted tier only; add the sandboxed tier before accepting third-party adapters.
 - **Debt-007:** Benchmark model pin. `claude-3-5-sonnet-20241022` is likely retired, which would make the Reference Benchmark Standard unreproducible. Owner decision needed on a replacement pin before `tests/failure_benchmark.rs` runs against a live model.
 - **Debt-008 (proposal):** Adapter capability declarations, so weak adapters fail safe. Each adapter declares whether its provider honors idempotency tokens, supports probing, and supports compensation per operation; the kernel derives policy from it (no idempotency → no automatic retry; no probe → indeterminate outcomes escalate to a human; no compensation → approval required before dispatch).
 - **Debt-009 (proposal):** Supervision ADR. Define runtime feedback to the agent as structured tool results only (never prompt edits, per ADR-001), and harness process termination after repeated rejected calls.
+- **Debt-010:** Duplicate match policy. When the in-flight action hash (ADR-006) matches an earlier in-flight or committed action from a different step, should the runtime return the earlier receipt or require confirmation? Must be settled during Action Hashing.
 
 ---
 
 ## 4. Immediate Backlog (MVP Sprint)
 - [x] **SPI Core (v1):** Implement `ResourceAdapter` trait in `src/adapter.rs` (`inject_idempotency_token`, `execute`, `verification_probe`, `register_compensation`) and the kernel dispatch path in `src/dispatch.rs`. *Owner signed off 2026-10-02. Planned amendments: Debt-005 (compensation timing), Debt-006 (adapter trust tiers), Debt-008 (capability declarations).*
-- [ ] **Action Hashing:** Implement in-flight semantic action hash ring in `src/hashing.rs`.
+- [ ] **Action Hashing:** Implement in-flight semantic action hash ring in `src/hashing.rs` (key derivation per ADR-006; settle Debt-010).
+- [ ] **Step Log:** Append-only step log per ADR-005 (SQLite first, Postgres option), written around `dispatch`, with duplicate-call caching from committed or in-flight keys.
 - [ ] **Pre-Dispatch Policy:** Extend the kernel guard from token checks to policy: phase gating, approval/lease for operations adapters mark destructive, approval when no compensation is registrable, and throttling of repeated rejected calls. Rejections return to the harness as structured tool results.
 - [ ] **Reference Adapter:** Implement concrete `AwsResourceAdapter` in `src/adapters/aws.rs`.
 - [ ] **Failure Benchmark:** Wire `tests/failure_benchmark.rs` contrasting vanilla agent harnesses vs. runtime transactional rollback.
+- [ ] **MCP Server:** Expose the runtime to harnesses as an MCP server wrapping real tools and publishing the phase-allowed tool set.
+- [ ] **Loop Detection:** Sliding-window detector (tool name + argument hash) returning structured intercept errors.
+- [ ] **Audit CLI:** CLI or local dashboard for step status and the audit log.
 
 ---
 
@@ -107,3 +114,16 @@
   2. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first).
   3. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
   4. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
+
+### [2026-10-02] - MVP Spec Revision & Reconciliation
+- **Problem:** The MVP Spec (Google Doc "AI Agent Runtime MVP - 4-6 Week Product Specification") had drifted from this ledger: Python ABC adapters, a three-phase SPI, developer-written compensations as the default, key derivation without `step_id`, an extra suspend/resume feature, conversation-history pruning that crossed ADR-001, and no pre-dispatch policy.
+- **Precedence (refines the 2026-09-30 two-tier model):** The MVP Spec owns scope (what is in and out of the MVP, milestones). This ledger owns invariants, ADRs, debt, backlog, and state. On a technical conflict, the ledger wins; scope changes are made in the spec and logged here.
+- **Decisions (owner-approved):**
+  - Dropped "Async Tool Suspension & Callback Primitives" from the MVP. Suspending and resuming agent execution is harness/workflow-engine territory. Replaced by **pending action tracking** (post-MVP): long-running side effects stay PENDING, resolve by probe or webhook, and keep their compensation on the stack.
+  - MVP is three features: idempotency/probing/lost-response reconciliation; step log and LIFO compensation; pre-dispatch policy and guardrails.
+  - Compensation defaults to adapter-supplied inverses per provider operation; developers may override or add their own.
+  - Adopted ADR-005 (SQLite/Postgres step log) and ADR-006 (key derivation); opened Debt-010 (duplicate match policy).
+  - MVP integration is the MCP server. Python client SDK and LangGraph interceptor are post-MVP untrusted clients.
+  - Out of MVP: payload pointerizing, distributed leases, agent termination, sandboxed/non-Rust adapters, reworded-duplicate detection, conversation-history pruning (never in scope, per ADR-001).
+- **Shipped:** Rewrote the spec in place to match the ledger (four-phase Rust SPI, kernel-owned guard, policy, milestones aligned to the backlog, toned-down claims). The previous text is in the doc's version history.
+- **Next Actions:** Unchanged from the previous entry, except item 1: the Google Docs MCP is now connected, but pushing the repo to a remote is still outstanding.
