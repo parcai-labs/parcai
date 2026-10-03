@@ -1,12 +1,15 @@
 ---
-description: Universal project context, invariants, and state tracking from the Project Ledger
+description: Universal project context, invariants, and state tracking from the Project Ledger and MVP Spec
 globs: *
 alwaysApply: true
 ---
 
 # Runtime Core Governance
 
+At the start of every session, read both governing documents in full: @PROJECT_LEDGER.md and @docs/MVP_SPEC.md.
+
 Before proposing architecture, modifying code, or executing tasks:
-1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`.
+1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`. Ground MVP scope (what is in or out of the MVP, and milestones) in `docs/MVP_SPEC.md`. On a technical conflict, the ledger wins; log scope changes to the spec in the ledger.
 2. **Invariants:** Strictly adhere to the "Locked Invariants" defined in `PROJECT_LEDGER.md` (e.g., client-side idempotency keys, LIFO saga rollbacks, ResourceAdapter SPI). Do not contradict settled ADRs.
-3. **Execution Priority:** When asked to implement or fix items without explicit direction, pull the top unblocked item from the "Immediate Backlog" in `PROJECT_LEDGER.md`.
+3. **Scope:** Do not build features the spec marks post-MVP or out of scope without explicit owner direction.
+4. **Execution Priority:** When asked to implement or fix items without explicit direction, pull the top unblocked item from the "Immediate Backlog" in `PROJECT_LEDGER.md`.
