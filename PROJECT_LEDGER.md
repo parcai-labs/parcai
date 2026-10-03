@@ -98,9 +98,12 @@
 
 ### [2026-10-02] - Positioning & Open Design Items
 - **Positioning (vs. Temporal/Restate):** Durable execution, sagas, and event-history audit trails already exist there. Our differentiators: (1) sits under any harness without rewriting the agent; (2) adapters supply idempotency, probing, and compensation per provider operation, so actions the developer never anticipated are still safe; (3) the caller is treated as untrusted and can be gated, blocked, or killed. Lead the pitch with pre-dispatch damage prevention and the action-level audit trail; automatic compensation is the safety net.
+- **Integration path:** Present the runtime to harnesses as an MCP server wrapping real tools, so harnesses adopt it without code changes and the runtime controls the published tool list.
+- **Adapter-quality ideas (unscheduled):** Reusable conformance test kit with a fault-injecting fake provider; kernel-side checks on adapter output (token present in built request, provider matches adapter); declarative config adapters for simple REST APIs; adapter generation from OpenAPI specs.
 - **Recorded:** Tool-masking clarification (State Hygiene), Debt-006 through Debt-009, Pre-Dispatch Policy backlog item.
 - **Sign-off:** Owner signed off SPI Core as v1 (commit `e37b2c2`). Debt-005, Debt-006, and Debt-008 are expected to amend the trait; amendments follow the same review-then-sign-off process.
 - **Next Actions:**
-  1. Implement in-flight semantic action hash ring in `src/hashing.rs`.
-  2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
-  3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
+  1. **Remind owner at session start:** the repo has no remote, so this ledger exists only on the local machine. Push to a remote before relying on it as the source of truth. Optionally connect the Google Docs MCP for a read-only summary generated from this ledger.
+  2. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first).
+  3. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
+  4. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
