@@ -55,6 +55,8 @@
 
 ## 5. Session Log & Deltas
 
+Log each session on the local calendar date. Work done before 06:00 local time is appended to the previous day's entry.
+
 ### [2026-09-30] - Architecture Primitives & Context Setup
 - **Decisions:** Established two-tier documentation model: formal MVP Spec (static source of truth) vs. Project Ledger (dynamic state machine).
 - **Tooling:** Standardized on `.cursor/rules/runtime-core.mdc` and repo-level markdown ledger for LLM context injection.
@@ -127,8 +129,6 @@
   - Out of MVP: payload pointerizing, distributed leases, agent termination, sandboxed/non-Rust adapters, reworded-duplicate detection, conversation-history pruning (never in scope, per ADR-001).
 - **Shipped:** Rewrote the spec in place to match the ledger (four-phase Rust SPI, kernel-owned guard, policy, milestones aligned to the backlog, toned-down claims). The previous text is in the doc's version history.
 - **Next Actions:** Unchanged from the previous entry, except item 1: the Google Docs MCP is now connected, but pushing the repo to a remote is still outstanding.
-
-### [2026-10-03] - MVP Spec Moved Into Repo
 - **Decision (owner-approved):** The canonical MVP Spec is now `docs/MVP_SPEC.md`, converted from the revised Google Doc. The Google Doc is a non-canonical copy; edit the repo file, not the doc.
 - **Tooling:** `.cursor/rules/runtime-core.mdc` now has agents read both `PROJECT_LEDGER.md` and `docs/MVP_SPEC.md` at session start, states the precedence rule, and forbids building post-MVP or out-of-scope features without owner direction.
 - **Next Actions:**
@@ -136,3 +136,11 @@
   2. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first; settle Debt-010).
   3. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
   4. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
+
+### [2026-10-03] - GitHub Remote
+- **Decision (owner-approved):** Host the repo on GitHub, not Cursor Origin. Origin was considered and declined; GitHub remains reachable by Cursor agents, including cloud agents and Bugbot.
+- **Shipped:** Private repo `https://github.com/wllipar/agent-runtime`. `main` tracks `origin/main`.
+- **Next Actions:**
+  1. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first; settle Debt-010).
+  2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
+  3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.

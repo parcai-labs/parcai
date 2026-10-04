@@ -13,3 +13,4 @@ Before proposing architecture, modifying code, or executing tasks:
 2. **Invariants:** Strictly adhere to the "Locked Invariants" defined in `PROJECT_LEDGER.md` (e.g., client-side idempotency keys, LIFO saga rollbacks, ResourceAdapter SPI). Do not contradict settled ADRs.
 3. **Scope:** Do not build features the spec marks post-MVP or out of scope without explicit owner direction.
 4. **Execution Priority:** When asked to implement or fix items without explicit direction, pull the top unblocked item from the "Immediate Backlog" in `PROJECT_LEDGER.md`.
+5. **Session log dating:** Log session work on the local calendar date. Work done before 06:00 local time is appended to the previous day's entry in `PROJECT_LEDGER.md`.
