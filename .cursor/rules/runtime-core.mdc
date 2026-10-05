@@ -6,7 +6,7 @@ alwaysApply: true
 
 # Runtime Core Governance
 
-At the start of every session, read both governing documents in full: @PROJECT_LEDGER.md and @docs/MVP_SPEC.md. Then read the Google Doc Gemini maintains daily (https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0) and compare it to the local `PROJECT_LEDGER.md`. Report each difference and whether you agree or disagree with Gemini's suggested change. `PROJECT_LEDGER.md` stays canonical: do not apply a suggested change to the ledger or `docs/MVP_SPEC.md` unless the owner accepts it.
+At the start of every session, read both governing documents in full: @PROJECT_LEDGER.md and @docs/MVP_SPEC.md. Then read the Google Doc Gemini maintains daily (https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0) and compare it to the local `docs/MVP_SPEC.md`. Report each difference and whether you agree or disagree with Gemini's suggested change. `docs/MVP_SPEC.md` stays the canonical spec: do not apply a suggested change unless the owner accepts it.
 
 Before proposing architecture, modifying code, or executing tasks:
 1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`. Ground MVP scope (what is in or out of the MVP, and milestones) in `docs/MVP_SPEC.md`. On a technical conflict, the ledger wins; log scope changes to the spec in the ledger.

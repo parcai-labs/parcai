@@ -146,8 +146,8 @@ Log each session on the local calendar date. Work done before 06:00 local time i
   3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
 
 ### [2026-10-04] - Gemini Doc Review
-- **Decision (owner-approved):** `PROJECT_LEDGER.md` remains the canonical copy. Google Gemini suggests changes and maintains the Google Doc daily: https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0. At the start of every Cursor agent session, compare that doc to the local ledger and report agreement or disagreement with each suggested change. Do not apply a suggestion to the ledger or `docs/MVP_SPEC.md` unless the owner accepts it.
-- **Shipped:** The same statement is in the Google Doc's opening paragraph. `.cursor/rules/runtime-core.mdc` requires the comparison at session start.
+- **Decision (owner-approved, corrected):** `docs/MVP_SPEC.md` remains the canonical MVP spec. Google Gemini suggests changes and maintains the Google Doc daily: https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0. At the start of every Cursor agent session, compare that doc to the local `docs/MVP_SPEC.md` and report agreement or disagreement with each suggested change. Do not apply a suggestion to `docs/MVP_SPEC.md` unless the owner accepts it. `PROJECT_LEDGER.md` remains canonical for invariants, ADRs, debt, backlog, and state.
+- **Shipped:** Corrected the Google Doc opening and `.cursor/rules/runtime-core.mdc`, which had compared the doc to the ledger.
 - **Next Actions:**
   1. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first; settle Debt-010).
   2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
