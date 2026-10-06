@@ -152,3 +152,12 @@ Log each session on the local calendar date. Work done before 06:00 local time i
   1. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first; settle Debt-010).
   2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
   3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
+
+### [2026-10-05] - Session Start, Gemini Doc Comparison
+- **Comparison:** Read Gemini's Google Doc against `docs/MVP_SPEC.md`. No body, scope, or milestone changes. `docs/MVP_SPEC.md` unchanged.
+- **Difference (opening only):** The Google Doc preamble, dated Revised 2026-10-04, states that `docs/MVP_SPEC.md` is canonical, that Gemini maintains the doc, and that Cursor reviews it each session. It says the doc "covers" MVP scope and drops "scope changes are made here and logged in the ledger." The canonical spec still says Revised 2026-10-02, that it "owns" MVP scope, and that scope changes are made in the spec and logged here.
+- **Judgment:** Agree the preamble belongs on the non-canonical Google Doc. Disagree with copying it into `docs/MVP_SPEC.md`, changing "owns" to "covers", dropping the scope-change sentence, or bumping the spec's revision date. The Drive file title still says "4-6 Week"; the body and the canonical spec say 6 weeks. Disagree with widening the timeline; the Drive title is stale metadata.
+- **Next Actions:**
+  1. Implement in-flight semantic action hash ring in `src/hashing.rs` (design discussion first; settle Debt-010).
+  2. Resolve Debt-005, then implement `AwsResourceAdapter` in `src/adapters/aws.rs`.
+  3. Decide Debt-007 (benchmark pin), then wire `tests/failure_benchmark.rs`.
