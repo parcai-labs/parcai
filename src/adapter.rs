@@ -5,20 +5,24 @@
 //! probing, and compensation registration. Adapters must not format prompts or
 //! call the LLM.
 //!
-//! Idempotency tokens are kernel state on [`DispatchEnvelope`]. Where they appear
-//! on the wire (headers, payload fields, tags) is the adapter's concern.
+//! The idempotency token is runtime state on [`DispatchEnvelope`]. Where it appears
+//! on the wire (a header, a payload field, a tag) is the adapter's concern.
 //!
 //! Dispatch order (locked, implemented by [`crate::dispatch`]):
-//! 1. Kernel stamps tokens with [`stamp_kernel_tokens`].
-//! 2. Kernel runs [`verify_dispatch_invariants`], producing a [`VerifiedEnvelope`].
-//! 3. Adapter maps tokens onto the wire with [`ResourceAdapter::inject_idempotency_token`].
-//! 4. Adapter performs the side-effect with [`ResourceAdapter::execute`].
+//! 1. The runtime stamps the token with [`stamp_idempotency_token`].
+//! 2. The runtime runs [`verify_dispatch_invariants`], producing a [`VerifiedEnvelope`].
+//! 3. For side-effecting calls, the adapter describes the undo with
+//!    [`ResourceAdapter::register_compensation`] and the runtime records it as
+//!    pending, before any I/O (Debt-005).
+//! 4. Adapter maps the token onto the wire with [`ResourceAdapter::inject_idempotency_token`].
+//! 5. Adapter performs the side-effect with [`ResourceAdapter::execute`].
+//! 6. The runtime completes the pending undo with
+//!    [`ResourceAdapter::resolve_compensation`], from the response or a probe.
 
 use std::collections::BTreeMap;
 
 use serde_json::Value;
 
-pub const HTTP_CLIENT_TOKEN_HEADER: &str = "ClientToken";
 pub const HTTP_IDEMPOTENCY_KEY_HEADER: &str = "Idempotency-Key";
 
 /// Result of a post-dispatch or reconnect verification probe.
@@ -32,56 +36,77 @@ pub enum ProbeOutcome {
 /// Why a dispatch was rejected or failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
-    EmptyClientToken,
-    EmptyIdempotencyKey,
-    MissingKernelIdempotency {
-        provider: String,
+    EmptyIdempotencyToken,
+    MissingIdempotencyToken {
+        adapter_id: String,
         operation: String,
     },
+    /// The envelope names a different adapter than the one asked to run it.
+    AdapterMismatch {
+        envelope: String,
+        adapter: String,
+    },
+    /// The adapter cannot name the resource a call targets, or named it in a
+    /// form the runtime rejects. The call must not be dispatched.
+    UnresolvableTarget {
+        adapter_id: String,
+        operation: String,
+        detail: String,
+    },
     ProviderMapping {
-        provider: String,
+        adapter_id: String,
         detail: String,
     },
     /// The provider call failed or its outcome is unknown. Probe before retrying.
     Execution {
-        provider: String,
+        adapter_id: String,
+        detail: String,
+    },
+    /// The pending compensation could not be recorded, so the call was not
+    /// dispatched. Fails closed: no side effect without a recorded undo.
+    CompensationNotRecorded {
+        detail: String,
+    },
+    /// The adapter could not complete a pending compensation from the response
+    /// or probe state. The entry stays pending; do not guess an identifier.
+    CompensationUnresolved {
+        adapter_id: String,
+        operation: String,
         detail: String,
     },
 }
 
 /// Provider-agnostic intent the runtime is about to dispatch.
 ///
-/// Token fields are private so they can only be set through
-/// [`stamp_kernel_tokens`], which rejects empty values.
+/// The token field is private so it can only be set through
+/// [`stamp_idempotency_token`], which rejects empty values.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DispatchEnvelope {
-    pub provider: String,
+    pub adapter_id: String,
     pub operation: String,
     pub resource_ref: String,
     pub payload: Value,
     pub side_effecting: bool,
-    /// Wire metadata written by adapters. Kernel policy never reads it.
+    /// Wire metadata written by adapters. Runtime policy never reads it.
     pub headers: BTreeMap<String, String>,
-    client_token: Option<String>,
-    idempotency_key: Option<String>,
+    idempotency_token: Option<String>,
 }
 
 impl DispatchEnvelope {
     pub fn new(
-        provider: impl Into<String>,
+        adapter_id: impl Into<String>,
         operation: impl Into<String>,
         resource_ref: impl Into<String>,
         payload: Value,
     ) -> Self {
         Self {
-            provider: provider.into(),
+            adapter_id: adapter_id.into(),
             operation: operation.into(),
             resource_ref: resource_ref.into(),
             payload,
             side_effecting: true,
             headers: BTreeMap::new(),
-            client_token: None,
-            idempotency_key: None,
+            idempotency_token: None,
         }
     }
 
@@ -90,17 +115,13 @@ impl DispatchEnvelope {
         self
     }
 
-    pub fn client_token(&self) -> Option<&str> {
-        self.client_token.as_deref()
+    pub fn idempotency_token(&self) -> Option<&str> {
+        self.idempotency_token.as_deref()
     }
 
-    pub fn idempotency_key(&self) -> Option<&str> {
-        self.idempotency_key.as_deref()
-    }
-
-    fn missing_tokens(&self) -> AdapterError {
-        AdapterError::MissingKernelIdempotency {
-            provider: self.provider.clone(),
+    fn missing_token(&self) -> AdapterError {
+        AdapterError::MissingIdempotencyToken {
+            adapter_id: self.adapter_id.clone(),
             operation: self.operation.clone(),
         }
     }
@@ -110,7 +131,7 @@ impl DispatchEnvelope {
 ///
 /// Only that function can construct one, so holding a `VerifiedEnvelope` proves
 /// the guard ran. Adapters may edit wire fields (payload, headers) but not the
-/// envelope's identity or tokens.
+/// envelope's identity or token.
 ///
 /// ```compile_fail
 /// use agent_runtime::{DispatchEnvelope, VerifiedEnvelope};
@@ -139,7 +160,7 @@ impl VerifiedEnvelope {
     }
 }
 
-/// Observed remote state keyed by the injected client token.
+/// Observed remote state keyed by the injected idempotency token.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeResult {
     pub outcome: ProbeOutcome,
@@ -159,42 +180,77 @@ impl ProbeResult {
     }
 }
 
-/// LIFO saga entry describing how to undo a prior side-effect.
+/// An undo recorded before dispatch (Debt-005).
 ///
-/// Registration only: the adapter does not execute compensation here.
-/// The runtime pushes handles onto a compensation stack and pops LIFO.
+/// It is keyed by the idempotency token of the action it undoes and carries
+/// only what is known before the call: the inverse operation and a payload
+/// without provider-assigned identifiers (for example, no EC2 `InstanceId`).
+/// [`ResourceAdapter::resolve_compensation`] completes it after dispatch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct CompensationHandle {
-    pub handle_id: String,
-    pub provider: String,
+pub struct PendingCompensation {
+    /// Idempotency token of the action this undoes. Unique key on the stack.
+    pub action_token: String,
+    pub adapter_id: String,
     pub operation: String,
     pub resource_ref: String,
     pub inverse_operation: String,
     pub payload: Value,
-    pub idempotency_key: String,
+}
+
+/// LIFO saga entry describing how to undo a prior side-effect.
+///
+/// A resolved [`PendingCompensation`]: the adapter does not execute
+/// compensation. The runtime keeps handles on a compensation stack and
+/// dispatches them LIFO through the guarded path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CompensationHandle {
+    pub handle_id: String,
+    pub adapter_id: String,
+    pub operation: String,
+    pub resource_ref: String,
+    pub inverse_operation: String,
+    pub payload: Value,
+    pub idempotency_token: String,
 }
 
 /// Terraform-style provider lifecycle for runtime-mediated side-effects.
 ///
 /// Phases (locked):
-/// 1. Token injection — map kernel idempotency tokens onto the provider wire.
+/// 1. Token injection — map the idempotency token onto the provider wire.
 /// 2. Execution — perform the side-effect against the provider.
 /// 3. Verification probing — read remote state after loss of the in-flight call.
-/// 4. Compensation registration — describe the inverse action for LIFO rollback.
+/// 4. Compensation registration — describe the inverse action for LIFO rollback,
+///    before dispatch ([`ResourceAdapter::register_compensation`]) and again once
+///    provider identifiers exist ([`ResourceAdapter::resolve_compensation`]).
 ///
 /// The pre-dispatch guard is [`verify_dispatch_invariants`], not a trait method,
 /// so adapters cannot override it. Injection and execution accept only a
 /// [`VerifiedEnvelope`], so neither can run on an envelope that skipped the guard.
 pub trait ResourceAdapter {
-    /// Stable provider identifier (for example `aws` or `github`).
-    fn provider_id(&self) -> &str;
-
-    /// Write the kernel tokens onto the wire fields of `envelope`.
+    /// Stable adapter identifier chosen by the adapter author (for example `aws`).
     ///
-    /// Must not perform I/O and must not invent tokens: an envelope without
-    /// kernel tokens is an error. If the provider wire shape cannot carry the
-    /// token, return [`AdapterError::ProviderMapping`] rather than dispatching
-    /// without it.
+    /// Feeds every idempotency token and action hash, so it must never change
+    /// and must not include a version. A changed ID is a new adapter.
+    fn adapter_id(&self) -> &str;
+
+    /// Canonical URN of the resource `operation` targets, derived from `args`
+    /// and the adapter's own configuration (account, region, and so on).
+    ///
+    /// Must start with `adapter_id()` followed by `:`, and must normalize case
+    /// wherever the provider treats identifiers case-insensitively. Creates
+    /// name the container the resource will live in. Return
+    /// [`AdapterError::UnresolvableTarget`] rather than guessing. Callers use
+    /// [`resolve_resource_urn`], which checks the prefix.
+    fn resource_urn(&self, operation: &str, args: &Value) -> Result<String, AdapterError>;
+
+    /// Write the idempotency token onto the wire fields of `envelope`.
+    ///
+    /// Must not perform I/O and must not invent tokens: an envelope without an
+    /// idempotency token is an error. If the provider needs a different token shape,
+    /// convert it with a deterministic function and use the same function in
+    /// [`ResourceAdapter::verification_probe`]. If the wire shape cannot carry
+    /// the token, return [`AdapterError::ProviderMapping`] rather than
+    /// dispatching without it.
     fn inject_idempotency_token(&self, envelope: &mut VerifiedEnvelope)
         -> Result<(), AdapterError>;
 
@@ -211,68 +267,96 @@ pub trait ResourceAdapter {
     /// Must not re-issue the original side-effect.
     fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult;
 
-    /// Build a compensation handle for the runtime's LIFO saga stack.
+    /// Describe the undo of `envelope` before it is dispatched.
     ///
-    /// Must not execute the inverse operation, and must return an error rather
-    /// than a placeholder when the inverse cannot be identified.
+    /// Called by the runtime for side-effecting calls, after the guard and
+    /// before any I/O, so it cannot depend on provider-assigned identifiers.
+    /// Set `action_token` to the envelope's idempotency token. Must not execute
+    /// the inverse operation, and must return an error rather than guess when
+    /// no inverse exists; the runtime then does not dispatch.
     fn register_compensation(
         &self,
         envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError>;
+
+    /// Complete `pending` with identifiers from `outcome`.
+    ///
+    /// `outcome` is the `execute` response or, after an indeterminate result,
+    /// [`ProbeResult::provider_state`]; accept both shapes. Must not perform
+    /// I/O, and must return [`AdapterError::CompensationUnresolved`] rather
+    /// than a placeholder when the identifier is missing.
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
     ) -> Result<CompensationHandle, AdapterError>;
 }
 
-/// Set kernel idempotency tokens on `envelope`.
+/// Ask `adapter` for the URN `operation` targets and check its form.
 ///
-/// Kernel API. Tokens come from the runtime (WAL, action hashing), never from
-/// the harness.
-pub fn stamp_kernel_tokens(
+/// Runtime API. Rejects a URN that does not start with the adapter's ID, so an
+/// adapter cannot hash its actions into another adapter's namespace.
+pub fn resolve_resource_urn<A: ResourceAdapter + ?Sized>(
+    adapter: &A,
+    operation: &str,
+    args: &Value,
+) -> Result<String, AdapterError> {
+    let urn = adapter.resource_urn(operation, args)?;
+    let rest = urn
+        .strip_prefix(adapter.adapter_id())
+        .and_then(|rest| rest.strip_prefix(':'));
+    match rest {
+        Some(rest) if !rest.trim().is_empty() => Ok(urn),
+        _ => Err(AdapterError::UnresolvableTarget {
+            adapter_id: adapter.adapter_id().to_string(),
+            operation: operation.to_string(),
+            detail: format!("URN {urn:?} must start with \"{}:\"", adapter.adapter_id()),
+        }),
+    }
+}
+
+/// Set the idempotency token on `envelope`.
+///
+/// Runtime API. Tokens come from [`crate::hashing`] and the step log, never
+/// from the harness or adapters.
+pub fn stamp_idempotency_token(
     mut envelope: DispatchEnvelope,
-    client_token: impl Into<String>,
-    idempotency_key: impl Into<String>,
+    token: impl Into<String>,
 ) -> Result<DispatchEnvelope, AdapterError> {
-    let client_token = client_token.into();
-    let idempotency_key = idempotency_key.into();
-    if client_token.trim().is_empty() {
-        return Err(AdapterError::EmptyClientToken);
+    let token = token.into();
+    if token.trim().is_empty() {
+        return Err(AdapterError::EmptyIdempotencyToken);
     }
-    if idempotency_key.trim().is_empty() {
-        return Err(AdapterError::EmptyIdempotencyKey);
-    }
-    envelope.client_token = Some(client_token);
-    envelope.idempotency_key = Some(idempotency_key);
+    envelope.idempotency_token = Some(token);
     Ok(envelope)
 }
 
-/// Kernel pre-dispatch guard.
+/// Runtime pre-dispatch guard.
 ///
-/// Side-effecting envelopes must carry both kernel tokens. Read-only envelopes
-/// may omit them. The returned [`VerifiedEnvelope`] is the only input
+/// Side-effecting envelopes must carry the idempotency token. Read-only envelopes
+/// may omit it. The returned [`VerifiedEnvelope`] is the only input
 /// [`ResourceAdapter::execute`] accepts.
 pub fn verify_dispatch_invariants(
     envelope: DispatchEnvelope,
 ) -> Result<VerifiedEnvelope, AdapterError> {
-    if envelope.side_effecting {
-        let present = |token: Option<&str>| token.is_some_and(|t| !t.trim().is_empty());
-        if !present(envelope.client_token()) || !present(envelope.idempotency_key()) {
-            return Err(envelope.missing_tokens());
-        }
+    if envelope.side_effecting
+        && !envelope
+            .idempotency_token()
+            .is_some_and(|t| !t.trim().is_empty())
+    {
+        return Err(envelope.missing_token());
     }
     Ok(VerifiedEnvelope(envelope))
 }
 
-/// Copy kernel tokens into standard HTTP idempotency headers.
+/// Copy the idempotency token into the standard `Idempotency-Key` HTTP header.
 ///
-/// Helper for REST adapters. Not part of the kernel guard.
+/// Helper for REST adapters. Not part of the runtime guard.
 pub fn stamp_standard_http_headers(envelope: &mut VerifiedEnvelope) {
     let inner = &mut envelope.0;
-    if let Some(token) = &inner.client_token {
+    if let Some(token) = &inner.idempotency_token {
         inner
             .headers
-            .insert(HTTP_CLIENT_TOKEN_HEADER.to_string(), token.clone());
-    }
-    if let Some(key) = &inner.idempotency_key {
-        inner
-            .headers
-            .insert(HTTP_IDEMPOTENCY_KEY_HEADER.to_string(), key.clone());
+            .insert(HTTP_IDEMPOTENCY_KEY_HEADER.to_string(), token.clone());
     }
 }

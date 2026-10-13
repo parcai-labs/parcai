@@ -2,7 +2,7 @@
 name = "agent-runtime"
 version = "0.1.0"
 edition = "2021"
-description = "OS-level agent runtime kernel: side-effect dispatch, recovery, and provider SPI"
+description = "OS-level agent runtime: side-effect dispatch, recovery, and provider SPI"
 license = "MIT"
 
 [lib]
@@ -10,5 +10,8 @@ name = "agent_runtime"
 path = "src/lib.rs"
 
 [dependencies]
+ryu-js = "1.0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11.0"
+uuid = { version = "1.27.0", features = ["v7"] }
