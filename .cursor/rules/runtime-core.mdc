@@ -1,16 +1,16 @@
 ---
-description: Universal project context, invariants, and state tracking from the Project Ledger and MVP Spec
+description: Universal project context, invariants, and state tracking from the Project Ledger and the MVP Google Doc
 globs: *
 alwaysApply: true
 ---
 
 # Runtime Core Governance
 
-At the start of every session, read both governing documents in full: @PROJECT_LEDGER.md and @docs/MVP_SPEC.md. Then read the Google Doc Gemini maintains daily (https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0) and compare it to the local `docs/MVP_SPEC.md`. Report each difference and whether you agree or disagree with Gemini's suggested change. `docs/MVP_SPEC.md` stays the canonical spec: do not apply a suggested change unless the owner accepts it.
+At the start of every session, read @PROJECT_LEDGER.md in full, then read the MVP Google Doc in full (https://docs.google.com/document/d/1zmfn4eeXisRljL9YYfZT8KzRyJPz3ZTd_w2kOdtRss0). The Google Doc is the source of truth for MVP scope (what is in or out of the MVP, and milestones). Your first job is to call out every disagreement between the Google Doc and `PROJECT_LEDGER.md`. Bias toward editing `PROJECT_LEDGER.md` to match the doc: make the edit and log it with the doc's `revisionId`. Exception: if matching the doc would change a Locked Invariant or a settled ADR, do not edit; call it out and ask the owner first. Quote the doc's own wording when you describe a disagreement, re-read the section instead of relying on earlier ledger summaries, and say what you have not verified. Do not read `docs/MVP_SPEC.md`; it is retired and will be deleted. Do not edit the Google Doc or `docs/MVP_SPEC.md`: your only maintained document is `PROJECT_LEDGER.md`.
 
 Before proposing architecture, modifying code, or executing tasks:
-1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`. Ground MVP scope (what is in or out of the MVP, and milestones) in `docs/MVP_SPEC.md`. On a technical conflict, the ledger wins; log scope changes to the spec in the ledger.
+1. **Source of Truth:** Ground all context, API contracts, and active state in `PROJECT_LEDGER.md`. Ground MVP scope (what is in or out of the MVP, and milestones) in the MVP Google Doc. On a technical conflict, the ledger wins; log scope changes you notice in the doc in the ledger.
 2. **Invariants:** Strictly adhere to the "Locked Invariants" defined in `PROJECT_LEDGER.md` (e.g., client-side idempotency keys, LIFO saga rollbacks, ResourceAdapter SPI). Do not contradict settled ADRs.
-3. **Scope:** Do not build features the spec marks post-MVP or out of scope without explicit owner direction.
+3. **Scope:** Do not build features the Google Doc or the ledger marks post-MVP or out of scope without explicit owner direction.
 4. **Execution Priority:** When asked to implement or fix items without explicit direction, pull the top unblocked item from the "Immediate Backlog" in `PROJECT_LEDGER.md`.
 5. **Session log dating:** Log session work on the local calendar date. Work done before 06:00 local time is appended to the previous day's entry in `PROJECT_LEDGER.md`.
