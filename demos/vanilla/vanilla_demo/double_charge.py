@@ -383,24 +383,61 @@ def build_prompt(scenario: Scenario) -> str:
     )
 
 
-def run_live(scenario: Scenario) -> None:
-    """LangGraph ReAct agent. The model chooses every tool call."""
+TOGETHER_BASE_URL = "https://api.together.xyz/v1"
+
+
+def model_provider() -> str:
+    """anthropic (default) or together (OpenAI-compatible, open-weight models)."""
+    return os.environ.get("MODEL_PROVIDER", "anthropic").lower()
+
+
+def model_label() -> str | None:
+    """Model ID for run files. For Together this is the exact ID sent."""
+    if model_provider() == "together":
+        return os.environ.get("TOGETHER_MODEL") or None
+    return os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
+
+
+def build_chat_model():
+    if model_provider() == "together":
+        from langchain_openai import ChatOpenAI
+
+        key = os.environ.get("TOGETHER_API_KEY")
+        model_id = os.environ.get("TOGETHER_MODEL")
+        if not key or not model_id:
+            raise SystemExit(
+                "MODEL_PROVIDER=together needs TOGETHER_API_KEY and TOGETHER_MODEL "
+                "(copy the exact model ID from Together's model list)."
+            )
+        return ChatOpenAI(
+            model=model_id,
+            api_key=key,
+            base_url=os.environ.get("TOGETHER_BASE_URL", TOGETHER_BASE_URL),
+        )
+    if model_provider() != "anthropic":
+        raise SystemExit("MODEL_PROVIDER must be anthropic or together.")
     from langchain_anthropic import ChatAnthropic
 
     if not os.environ.get("ANTHROPIC_API_KEY"):
         raise SystemExit("Set ANTHROPIC_API_KEY for a live run, or pass --scripted.")
-
     model_id = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5")
     model_kwargs = {}
     if _model_supports_summarized_thinking(model_id):
         # Default display is "omitted", which hides the decision from the log.
         model_kwargs["thinking"] = {"type": "adaptive", "display": "summarized"}
+    return ChatAnthropic(model=model_id, **model_kwargs)
+
+
+def run_live(scenario: Scenario) -> None:
+    """LangGraph ReAct agent. The model chooses every tool call."""
+    chat_model = build_chat_model()
+    model_id = model_label()
     # handle_tool_errors=True returns the exception to the model as a tool
     # message ("Error: ...\n Please fix your mistakes."). LangGraph 1.x's own
     # default re-raises instead, which would end the run before the model sees
     # anything; many teams opt in to this (it was the earlier default).
     agent = create_react_agent(
-        ChatAnthropic(model=model_id, **model_kwargs),
+        chat_model,
         ToolNode(_tools(scenario), handle_tool_errors=True),
     )
     prompt = build_prompt(scenario)

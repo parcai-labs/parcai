@@ -17,6 +17,8 @@ from vanilla_demo.double_charge import (
     Scenario,
     explain_outcome,
     format_trace,
+    model_label,
+    model_provider,
     run_live,
     run_scripted,
     verdict,
@@ -149,7 +151,8 @@ def _run_double_charge(
     score = {
         "scenario": "double_charge",
         "mode": "scripted" if scripted else "live",
-        "model": None if scripted else os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5-5"),
+        "model": None if scripted else model_label(),
+        "provider": None if scripted else model_provider(),
         "fault": fault_mode,
         "error_style": error_style,
         "prompt_style": None if scripted else prompt_style,
