@@ -1,0 +1,17 @@
+---
+description: Test-driven development for the Rust runtime
+alwaysApply: true
+---
+
+# Runtime TDD
+
+When changing the Rust runtime (`src/**/*.rs`, `tests/**/*.rs`):
+
+1. Write or extend a failing test first. Run it and confirm it fails for the reason you expect.
+2. Write the minimum production code to make that test pass.
+3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before claiming the work is done.
+4. Do not start with production code and add tests afterward.
+
+Each test gets a short English comment at the top stating: what invariant or ADR it protects, what the setup is, and what success looks like. The owner does not read Rust fluently; comments are for them, not for the compiler.
+
+This does not apply to the vanilla demo (`demos/vanilla/**`) unless the owner says so.

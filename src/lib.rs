@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod compensation;
 pub mod dispatch;
 pub mod hashing;
+pub mod step_log;
 
 pub use adapter::{
     resolve_resource_urn, stamp_idempotency_token, stamp_standard_http_headers,
@@ -21,4 +22,8 @@ pub use dispatch::{dispatch, CompensationStatus, Dispatched};
 pub use hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, CanonicalArgs,
     CanonicalJsonError, RunId, StepId,
+};
+pub use step_log::{
+    AttemptKind, DuplicateMatch, PolicyOutcome, StepAttemptRecord, StepInsert, StepLog,
+    StepLogError, StepRecord, StepStatus, WouldHaveBlockedSummary,
 };

@@ -1,0 +1,15 @@
+---
+description: Checks to run before commit or push
+alwaysApply: true
+---
+
+# Pre-flight
+
+Before creating a commit, opening a PR, or pushing:
+
+1. `cargo fmt --check`
+2. `cargo clippy --all-targets -- -D warnings`
+3. `cargo test`
+4. If `demos/vanilla/**` changed: `pytest -q` in `demos/vanilla` (offline; no secrets).
+
+Do not commit or push if any of those fail. Do not skip hooks. If GitHub still rejects the push for missing `workflow` scope, stop and tell the owner to run `gh auth refresh -h github.com -s workflow`.
