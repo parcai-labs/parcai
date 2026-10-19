@@ -25,5 +25,5 @@ pub use hashing::{
 };
 pub use step_log::{
     AttemptKind, DuplicateMatch, PolicyOutcome, StepAttemptRecord, StepInsert, StepLog,
-    StepLogError, StepRecord, StepStatus, WouldHaveBlockedSummary,
+    StepLogError, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
 };

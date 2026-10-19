@@ -4,14 +4,16 @@
 //! duplicate window queries (Debt-010), in-flight concurrency enforcement,
 //! and end-to-end integration with `dispatch()`.
 
+use std::cell::RefCell;
 use std::fs;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use agent_runtime::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DispatchEnvelope, DuplicateMatch,
     PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, RunId, StepId,
-    StepInsert, StepLog, VerifiedEnvelope,
+    StepInsert, StepLog, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -160,7 +162,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
         json!({ "amount": 2500, "currency": "usd" }),
     );
 
-    let dispatched = dispatch(&adapter, &mut log, envelope, token).unwrap();
+    let dispatched = dispatch(&adapter, &mut log, envelope, token, None).unwrap();
     assert!(dispatched.output.is_ok());
     assert!(matches!(
         dispatched.compensation,
@@ -228,7 +230,7 @@ fn dispatch_inject_failure_discards_compensation_in_sqlite() {
     );
     let token = "token_inject_fail";
 
-    let res = dispatch(&adapter, &mut log, envelope, token);
+    let res = dispatch(&adapter, &mut log, envelope, token, None);
     assert!(matches!(res, Err(AdapterError::ProviderMapping { .. })));
 
     // Compensation entry in SQLite should be DISCARDED
@@ -290,4 +292,151 @@ fn observe_only_mode_records_and_reports_would_have_blocked() {
     assert_eq!(report[0].operation, "execute_ddl");
     assert_eq!(report[0].reason, "destructive_requires_approval");
     assert_eq!(report[0].count, 1);
+}
+
+/// Opens the same SQLite file during execute() so we can see the step row
+/// while dispatch still holds the other connection.
+struct ExecuteSeesPendingAdapter {
+    db_path: PathBuf,
+    run_id: RunId,
+    step_id: StepId,
+    status_during_execute: RefCell<Option<StepStatus>>,
+}
+
+impl ResourceAdapter for ExecuteSeesPendingAdapter {
+    fn adapter_id(&self) -> &str {
+        "stripe"
+    }
+
+    fn resource_urn(&self, _operation: &str, _args: &Value) -> Result<String, AdapterError> {
+        Ok("stripe:charges.create:resource_1".into())
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        stamp_standard_http_headers(envelope);
+        Ok(())
+    }
+
+    fn execute(&self, _envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let reader = StepLog::open(&self.db_path).expect("second connection to the WAL file");
+        let status = reader
+            .get_step(self.run_id, self.step_id)
+            .expect("step lookup")
+            .map(|row| row.status);
+        *self.status_during_execute.borrow_mut() = status;
+        Ok(json!({ "provider_id": "ch_live" }))
+    }
+
+    fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
+        ProbeResult::new(ProbeOutcome::Applied, envelope.resource_ref.clone())
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        Ok(PendingCompensation {
+            action_token: envelope.idempotency_token().unwrap_or_default().into(),
+            adapter_id: self.adapter_id().into(),
+            operation: envelope.operation.clone(),
+            resource_ref: envelope.resource_ref.clone(),
+            inverse_operation: "undo_charges.create".into(),
+            payload: json!({}),
+        })
+    }
+
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        Ok(CompensationHandle {
+            handle_id: pending.action_token.clone(),
+            adapter_id: pending.adapter_id.clone(),
+            operation: pending.operation.clone(),
+            resource_ref: pending.resource_ref.clone(),
+            inverse_operation: pending.inverse_operation.clone(),
+            payload: json!({ "provider_id": outcome["provider_id"] }),
+            idempotency_token: format!("undo_{}", pending.action_token),
+        })
+    }
+}
+
+#[test]
+fn dispatch_writes_pending_before_execute_then_committed() {
+    // Purpose: dispatch, not the test, must write the WAL step. The provider
+    // call (execute) may run only after that row is PENDING. After a successful
+    // provider call the same row must be COMMITTED.
+    // Setup: on-disk SQLite so execute() can open a second connection and read
+    // the row. The test does not call record_pending_step or commit_step.
+    // Success: during execute the row is PENDING; after dispatch it is COMMITTED.
+    let temp_dir = std::env::temp_dir().join(format!("agent_runtime_tdd_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("step_log.db");
+
+    let mut log = StepLog::open(&db_path).unwrap();
+    let run_id = RunId::new();
+    let cred_id = "cred_tdd";
+    log.ensure_run(run_id, cred_id, None, None).unwrap();
+
+    let adapter = ExecuteSeesPendingAdapter {
+        db_path: db_path.clone(),
+        run_id,
+        step_id: StepId::FIRST,
+        status_during_execute: RefCell::new(None),
+    };
+    let args = canonical_json(r#"{"amount": 2500, "currency": "usd"}"#).unwrap();
+    let target = ActionTarget {
+        adapter_id: adapter.adapter_id(),
+        operation: "charges.create",
+        args: &args,
+        resource_urn: "stripe:charges.create:resource_1",
+    };
+    let token = "token_tdd_001";
+    let hash = "hash_tdd_001";
+
+    let envelope = DispatchEnvelope::new(
+        "stripe",
+        "charges.create",
+        "stripe:charges.create:resource_1",
+        json!({ "amount": 2500, "currency": "usd" }),
+    );
+
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        envelope,
+        token,
+        Some((
+            StepInsert {
+                run_id,
+                step_id: StepId::FIRST,
+                credential_id: cred_id,
+                target: &target,
+                idempotency_token: token,
+                action_hash: hash,
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok());
+
+    assert_eq!(
+        *adapter.status_during_execute.borrow(),
+        Some(StepStatus::Pending),
+        "execute must see a PENDING step row; dispatch is supposed to write it before provider I/O"
+    );
+
+    let after = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    assert_eq!(after.status, StepStatus::Committed);
+    assert_eq!(after.idempotency_token, token);
+    assert_eq!(after.action_hash, hash);
+    assert_eq!(after.credential_id, cred_id);
+    assert_eq!(after.resource_urn, target.resource_urn);
 }

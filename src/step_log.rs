@@ -126,6 +126,64 @@ pub struct StepInsert<'a> {
     pub duplicate_of: Option<&'a str>,
 }
 
+/// Writes `steps` rows around dispatch. The in-memory compensation stack
+/// no-ops; [`StepLog`] records PENDING then COMMITTED or FAILED.
+pub trait StepSink {
+    fn begin_step(
+        &self,
+        insert: StepInsert<'_>,
+        policy_outcome: PolicyOutcome,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        let _ = (insert, policy_outcome);
+        Ok(())
+    }
+
+    fn finish_step(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        output: &Result<Value, crate::adapter::AdapterError>,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        let _ = (run_id, step_id, output);
+        Ok(())
+    }
+}
+
+impl StepSink for crate::compensation::CompensationStack {}
+
+fn step_log_adapter_error(err: StepLogError) -> crate::adapter::AdapterError {
+    crate::adapter::AdapterError::CompensationNotRecorded {
+        detail: format!("step log: {err}"),
+    }
+}
+
+impl StepSink for StepLog {
+    fn begin_step(
+        &self,
+        insert: StepInsert<'_>,
+        policy_outcome: PolicyOutcome,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        self.record_pending_step(insert, policy_outcome)
+            .map_err(step_log_adapter_error)
+    }
+
+    fn finish_step(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        output: &Result<Value, crate::adapter::AdapterError>,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        match output {
+            Ok(value) => self
+                .commit_step(run_id, step_id, value)
+                .map_err(step_log_adapter_error),
+            Err(error) => self
+                .fail_step(run_id, step_id, &format!("{error:?}"))
+                .map_err(step_log_adapter_error),
+        }
+    }
+}
+
 /// A duplicate action spotted within the operator-configured window (Debt-010).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DuplicateMatch {

@@ -10,8 +10,8 @@ use agent_runtime::{
     dispatch, resolve_compensation, resolve_resource_urn, stamp_idempotency_token,
     stamp_standard_http_headers, verify_dispatch_invariants, AdapterError, CompensationEntry,
     CompensationError, CompensationHandle, CompensationLog, CompensationStack, CompensationStatus,
-    DispatchEnvelope, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter,
-    VerifiedEnvelope, HTTP_IDEMPOTENCY_KEY_HEADER,
+    DispatchEnvelope, Dispatched, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter,
+    StepSink, VerifiedEnvelope, HTTP_IDEMPOTENCY_KEY_HEADER,
 };
 use serde_json::{json, Value};
 
@@ -391,10 +391,23 @@ fn aws_inject_rejects_payload_that_cannot_carry_token() {
     ));
 }
 
+fn run_dispatch<A, L>(
+    adapter: &A,
+    log: &mut L,
+    envelope: DispatchEnvelope,
+    token: &str,
+) -> Result<Dispatched, AdapterError>
+where
+    A: ResourceAdapter,
+    L: CompensationLog + StepSink,
+{
+    dispatch(adapter, log, envelope, token, None)
+}
+
 #[test]
 fn dispatch_runs_full_order_and_executes() {
     let adapter = MemoryAdapter::new();
-    let dispatched = dispatch(
+    let dispatched = run_dispatch(
         &adapter,
         &mut CompensationStack::new(),
         charge_envelope(),
@@ -418,7 +431,7 @@ fn dispatch_runs_full_order_and_executes() {
 fn dispatch_rejects_before_execute() {
     let adapter = MemoryAdapter::new();
     assert_eq!(
-        dispatch(
+        run_dispatch(
             &adapter,
             &mut CompensationStack::new(),
             charge_envelope(),
@@ -434,7 +447,7 @@ fn dispatch_rejects_before_execute() {
 fn dispatch_rejects_envelope_for_another_adapter() {
     let adapter = MemoryAdapter::new();
     assert_eq!(
-        dispatch(
+        run_dispatch(
             &adapter,
             &mut CompensationStack::new(),
             run_instances_envelope(json!({})),
@@ -451,7 +464,7 @@ fn dispatch_rejects_envelope_for_another_adapter() {
 
 #[test]
 fn dispatch_stops_when_inject_fails() {
-    let err = dispatch(
+    let err = run_dispatch(
         &AwsStyleAdapter,
         &mut CompensationStack::new(),
         run_instances_envelope(json!("not-an-object")),
@@ -464,7 +477,7 @@ fn dispatch_stops_when_inject_fails() {
 #[test]
 fn dropped_response_keeps_envelope_for_probe() {
     let adapter = MemoryAdapter::dropping_responses();
-    let dispatched = dispatch(
+    let dispatched = run_dispatch(
         &adapter,
         &mut CompensationStack::new(),
         charge_envelope(),
@@ -535,11 +548,13 @@ impl CompensationLog for UnavailableLog {
     }
 }
 
+impl StepSink for UnavailableLog {}
+
 #[test]
 fn dispatch_resolves_compensation_from_the_response() {
     let adapter = MemoryAdapter::new();
     let mut stack = CompensationStack::new();
-    let dispatched = dispatch(&adapter, &mut stack, charge_envelope(), "tok-7").unwrap();
+    let dispatched = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-7").unwrap();
     let CompensationStatus::Resolved(handle) = &dispatched.compensation else {
         panic!("expected resolved, got {:?}", dispatched.compensation);
     };
@@ -553,7 +568,7 @@ fn dispatch_resolves_compensation_from_the_response() {
 #[test]
 fn dispatch_does_not_execute_when_compensation_cannot_be_recorded() {
     let adapter = MemoryAdapter::new();
-    let err = dispatch(&adapter, &mut UnavailableLog, charge_envelope(), "tok-8").unwrap_err();
+    let err = run_dispatch(&adapter, &mut UnavailableLog, charge_envelope(), "tok-8").unwrap_err();
     assert!(matches!(err, AdapterError::CompensationNotRecorded { .. }));
     assert!(adapter.remote.borrow().is_empty());
 }
@@ -562,7 +577,7 @@ fn dispatch_does_not_execute_when_compensation_cannot_be_recorded() {
 fn dispatch_rejects_a_compensation_keyed_by_the_wrong_token() {
     let adapter = MemoryAdapter::with_bad_action_token();
     let mut stack = CompensationStack::new();
-    let err = dispatch(&adapter, &mut stack, charge_envelope(), "tok-9").unwrap_err();
+    let err = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-9").unwrap_err();
     assert!(matches!(err, AdapterError::CompensationNotRecorded { .. }));
     assert!(adapter.remote.borrow().is_empty());
     assert!(stack.entries().is_empty());
@@ -573,7 +588,7 @@ fn read_only_dispatch_registers_no_compensation() {
     let adapter = MemoryAdapter::new();
     let mut stack = CompensationStack::new();
     let dispatched =
-        dispatch(&adapter, &mut stack, read_only(charge_envelope()), "tok-10").unwrap();
+        run_dispatch(&adapter, &mut stack, read_only(charge_envelope()), "tok-10").unwrap();
     assert_eq!(dispatched.compensation, CompensationStatus::NotRequired);
     assert!(stack.entries().is_empty());
 }
@@ -582,7 +597,7 @@ fn read_only_dispatch_registers_no_compensation() {
 fn indeterminate_outcome_leaves_compensation_pending_until_probe_resolves_it() {
     let adapter = MemoryAdapter::dropping_responses();
     let mut stack = CompensationStack::new();
-    let dispatched = dispatch(&adapter, &mut stack, charge_envelope(), "tok-11").unwrap();
+    let dispatched = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-11").unwrap();
     let CompensationStatus::Pending(pending) = &dispatched.compensation else {
         panic!("expected pending, got {:?}", dispatched.compensation);
     };
@@ -603,7 +618,7 @@ fn indeterminate_outcome_leaves_compensation_pending_until_probe_resolves_it() {
 fn unresolvable_compensation_stays_pending_after_execution() {
     let adapter = MemoryAdapter::with_bare_response();
     let mut stack = CompensationStack::new();
-    let dispatched = dispatch(&adapter, &mut stack, charge_envelope(), "tok-12").unwrap();
+    let dispatched = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-12").unwrap();
     assert!(dispatched.output.is_ok());
     assert!(matches!(
         dispatched.compensation,
@@ -621,7 +636,7 @@ fn unresolvable_compensation_stays_pending_after_execution() {
 #[test]
 fn failed_inject_discards_the_pending_compensation() {
     let mut stack = CompensationStack::new();
-    let err = dispatch(
+    let err = run_dispatch(
         &AwsStyleAdapter,
         &mut stack,
         run_instances_envelope(json!("not-an-object")),
@@ -638,7 +653,7 @@ fn failed_inject_discards_the_pending_compensation() {
 #[test]
 fn aws_style_compensation_gets_instance_id_after_dispatch() {
     let mut stack = CompensationStack::new();
-    let dispatched = dispatch(
+    let dispatched = run_dispatch(
         &AwsStyleAdapter,
         &mut stack,
         run_instances_envelope(json!({"InstanceType": "t4g.nano"})),

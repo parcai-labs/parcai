@@ -7,6 +7,7 @@ use crate::adapter::{
     DispatchEnvelope, PendingCompensation, ResourceAdapter, VerifiedEnvelope,
 };
 use crate::compensation::{resolve_compensation, CompensationLog};
+use crate::step_log::{StepInsert, StepSink};
 
 /// State of the undo for a dispatched call.
 #[derive(Debug, Clone, PartialEq)]
@@ -38,8 +39,9 @@ pub struct Dispatched {
     pub compensation: CompensationStatus,
 }
 
-/// Run the locked dispatch order: stamp, guard, register compensation, inject,
-/// execute, resolve compensation.
+/// Run the locked dispatch order: stamp, guard, write PENDING step (when
+/// `step` is `Some`), register compensation, inject, execute, mark the step
+/// COMMITTED or FAILED, resolve compensation.
 ///
 /// For side-effecting calls the pending compensation is recorded in `log`
 /// before any provider I/O; if it cannot be described or recorded, the call is
@@ -52,10 +54,11 @@ pub fn dispatch<A, L>(
     log: &mut L,
     envelope: DispatchEnvelope,
     idempotency_token: impl Into<String>,
+    step: Option<(StepInsert<'_>, crate::step_log::PolicyOutcome)>,
 ) -> Result<Dispatched, AdapterError>
 where
     A: ResourceAdapter + ?Sized,
-    L: CompensationLog + ?Sized,
+    L: CompensationLog + StepSink + ?Sized,
 {
     if envelope.adapter_id != adapter.adapter_id() {
         return Err(AdapterError::AdapterMismatch {
@@ -66,8 +69,26 @@ where
     let stamped = stamp_idempotency_token(envelope, idempotency_token)?;
     let mut verified = verify_dispatch_invariants(stamped)?;
 
+    let recorded_step = if let Some((insert, policy_outcome)) = step {
+        let run_id = insert.run_id;
+        let step_id = insert.step_id;
+        log.begin_step(insert, policy_outcome)?;
+        Some((run_id, step_id))
+    } else {
+        None
+    };
+
     let pending = if verified.envelope().side_effecting {
-        Some(record_pending_compensation(adapter, log, &verified)?)
+        match record_pending_compensation(adapter, log, &verified) {
+            Ok(pending) => Some(pending),
+            Err(error) => {
+                if let Some((run_id, step_id)) = recorded_step {
+                    let failed: Result<Value, AdapterError> = Err(error.clone());
+                    let _ = log.finish_step(run_id, step_id, &failed);
+                }
+                return Err(error);
+            }
+        }
     } else {
         None
     };
@@ -77,9 +98,17 @@ where
         if let Some(pending) = &pending {
             let _ = log.discard(&pending.action_token);
         }
+        if let Some((run_id, step_id)) = recorded_step {
+            let failed: Result<Value, AdapterError> = Err(error.clone());
+            let _ = log.finish_step(run_id, step_id, &failed);
+        }
         return Err(error);
     }
     let output = adapter.execute(&verified);
+
+    if let Some((run_id, step_id)) = recorded_step {
+        log.finish_step(run_id, step_id, &output)?;
+    }
 
     let compensation = match (pending, &output) {
         (None, _) => CompensationStatus::NotRequired,
