@@ -440,3 +440,315 @@ fn dispatch_writes_pending_before_execute_then_committed() {
     assert_eq!(after.credential_id, cred_id);
     assert_eq!(after.resource_urn, target.resource_urn);
 }
+
+/// Scripted provider for the lost-response loop. The test never calls probe
+/// or execute itself; `dispatch` must.
+struct LostResponseAdapter {
+    script: LostResponseScript,
+    executes: RefCell<Vec<String>>,
+    probes: RefCell<u32>,
+    applied: RefCell<Option<Value>>,
+}
+
+enum LostResponseScript {
+    /// First execute applies the charge, then the response is dropped.
+    AppliedThenDrop,
+    /// First execute never applies. A later execute with the same token succeeds.
+    AbsentThenSucceed,
+    /// Execute fails and the probe cannot tell whether it applied.
+    ProbeIndeterminate,
+}
+
+impl LostResponseAdapter {
+    fn new(script: LostResponseScript) -> Self {
+        Self {
+            script,
+            executes: RefCell::new(Vec::new()),
+            probes: RefCell::new(0),
+            applied: RefCell::new(None),
+        }
+    }
+}
+
+impl ResourceAdapter for LostResponseAdapter {
+    fn adapter_id(&self) -> &str {
+        "stripe"
+    }
+
+    fn resource_urn(&self, _operation: &str, _args: &Value) -> Result<String, AdapterError> {
+        Ok("stripe:charges.create:resource_1".into())
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        stamp_standard_http_headers(envelope);
+        Ok(())
+    }
+
+    fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let token = envelope
+            .envelope()
+            .idempotency_token()
+            .expect("runtime stamps the token before execute")
+            .to_string();
+        self.executes.borrow_mut().push(token.clone());
+        let dropped = Err(AdapterError::Execution {
+            adapter_id: self.adapter_id().into(),
+            detail: "connection reset after send".into(),
+        });
+        match self.script {
+            LostResponseScript::AppliedThenDrop => {
+                let state = json!({ "id": format!("ch_{token}") });
+                *self.applied.borrow_mut() = Some(state);
+                dropped
+            }
+            LostResponseScript::AbsentThenSucceed => {
+                if self.executes.borrow().len() == 1 {
+                    dropped
+                } else {
+                    let state = json!({ "id": format!("ch_{token}") });
+                    *self.applied.borrow_mut() = Some(state.clone());
+                    Ok(state)
+                }
+            }
+            LostResponseScript::ProbeIndeterminate => dropped,
+        }
+    }
+
+    fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
+        *self.probes.borrow_mut() += 1;
+        let resource_ref = envelope.resource_ref.clone();
+        match self.script {
+            LostResponseScript::AppliedThenDrop => {
+                let state = self
+                    .applied
+                    .borrow()
+                    .clone()
+                    .expect("probe runs after the dropped execute applied");
+                ProbeResult {
+                    outcome: ProbeOutcome::Applied,
+                    resource_ref,
+                    provider_state: state,
+                    detail: String::new(),
+                }
+            }
+            LostResponseScript::AbsentThenSucceed => {
+                ProbeResult::new(ProbeOutcome::Absent, resource_ref)
+            }
+            LostResponseScript::ProbeIndeterminate => ProbeResult {
+                outcome: ProbeOutcome::Indeterminate,
+                resource_ref,
+                provider_state: Value::Null,
+                detail: "provider lookup timed out".into(),
+            },
+        }
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        Ok(PendingCompensation {
+            action_token: envelope.idempotency_token().unwrap_or_default().into(),
+            adapter_id: self.adapter_id().into(),
+            operation: envelope.operation.clone(),
+            resource_ref: envelope.resource_ref.clone(),
+            inverse_operation: "undo_charges.create".into(),
+            payload: json!({}),
+        })
+    }
+
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        let id = outcome["id"]
+            .as_str()
+            .ok_or_else(|| AdapterError::CompensationUnresolved {
+                adapter_id: self.adapter_id().into(),
+                operation: pending.operation.clone(),
+                detail: "outcome has no id".into(),
+            })?;
+        Ok(CompensationHandle {
+            handle_id: pending.action_token.clone(),
+            adapter_id: pending.adapter_id.clone(),
+            operation: pending.operation.clone(),
+            resource_ref: pending.resource_ref.clone(),
+            inverse_operation: pending.inverse_operation.clone(),
+            payload: json!({ "id": id }),
+            idempotency_token: format!("undo_{}", pending.action_token),
+        })
+    }
+}
+
+fn open_lost_response_log(label: &str) -> (StepLog, RunId) {
+    let temp_dir =
+        std::env::temp_dir().join(format!("agent_runtime_{label}_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let log = StepLog::open(temp_dir.join("step_log.db")).unwrap();
+    let run_id = RunId::new();
+    log.ensure_run(run_id, "cred_lost", None, None).unwrap();
+    (log, run_id)
+}
+
+fn dispatch_lost_response(
+    adapter: &LostResponseAdapter,
+    log: &mut StepLog,
+    run_id: RunId,
+    token: &str,
+) -> agent_runtime::Dispatched {
+    let args = canonical_json(r#"{"amount": 2500, "currency": "usd"}"#).unwrap();
+    let target = ActionTarget {
+        adapter_id: "stripe",
+        operation: "charges.create",
+        args: &args,
+        resource_urn: "stripe:charges.create:resource_1",
+    };
+    let envelope = DispatchEnvelope::new(
+        "stripe",
+        "charges.create",
+        "stripe:charges.create:resource_1",
+        json!({ "amount": 2500, "currency": "usd" }),
+    );
+    dispatch(
+        adapter,
+        log,
+        envelope,
+        token,
+        Some((
+            StepInsert {
+                run_id,
+                step_id: StepId::FIRST,
+                credential_id: "cred_lost",
+                target: &target,
+                idempotency_token: token,
+                action_hash: "hash_lost",
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .expect("lost-response recovery stays inside dispatch")
+}
+
+#[test]
+fn lost_response_applied_is_committed_without_a_second_execute() {
+    // Protects Feature 1 lost-response reconciliation and Section 2.3: after a
+    // dropped execute, dispatch probes by the idempotency token before any
+    // retry. If the provider already applied the action, the runtime commits
+    // that result and does not send it again. The transport error is not the
+    // tool result, so the harness does not spend a model call replanning it.
+    // Setup: execute applies the charge, then reports a connection reset. The
+    // test does not call verification_probe.
+    // Success: one execute, attempts EXECUTE then PROBE, step COMMITTED with
+    // the probe's provider state, compensation resolved from that state.
+    let (mut log, run_id) = open_lost_response_log("applied");
+    let adapter = LostResponseAdapter::new(LostResponseScript::AppliedThenDrop);
+    let token = "token_lost_applied";
+
+    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+
+    assert_eq!(
+        adapter.executes.borrow().as_slice(),
+        &[token.to_string()],
+        "a probe that finds the action applied must not execute again"
+    );
+    assert_eq!(*adapter.probes.borrow(), 1);
+    assert_eq!(
+        dispatched.output.as_ref().expect("reconciled result"),
+        &json!({ "id": format!("ch_{token}") })
+    );
+    let CompensationStatus::Resolved(handle) = &dispatched.compensation else {
+        panic!("expected resolved undo, got {:?}", dispatched.compensation);
+    };
+    assert_eq!(handle.payload, json!({ "id": format!("ch_{token}") }));
+
+    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Committed);
+    assert_eq!(step.idempotency_token, token);
+    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    assert_eq!(
+        attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        vec![AttemptKind::Execute, AttemptKind::Probe]
+    );
+}
+
+#[test]
+fn lost_response_absent_is_retried_once_with_the_same_token() {
+    // Protects the ghost retry: when the probe says the dropped execute never
+    // applied, dispatch sends that same step again with the stored idempotency
+    // token. It does not mint a new token and it does not ask the model to retry.
+    // Setup: the first execute reports a connection reset and leaves no charge.
+    // The probe reports absent. The second execute succeeds.
+    // Success: both executes carry the original token, attempts are EXECUTE,
+    // PROBE, EXECUTE, and the one step is COMMITTED from the retry response.
+    let (mut log, run_id) = open_lost_response_log("absent");
+    let adapter = LostResponseAdapter::new(LostResponseScript::AbsentThenSucceed);
+    let token = "token_lost_absent";
+
+    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+
+    assert_eq!(
+        adapter.executes.borrow().as_slice(),
+        &[token.to_string(), token.to_string()],
+        "the ghost retry must reuse the stored idempotency token"
+    );
+    assert_eq!(*adapter.probes.borrow(), 1);
+    assert_eq!(
+        dispatched.output.as_ref().expect("retry result"),
+        &json!({ "id": format!("ch_{token}") })
+    );
+    assert!(matches!(
+        dispatched.compensation,
+        CompensationStatus::Resolved(_)
+    ));
+
+    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Committed);
+    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    assert_eq!(
+        attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        vec![
+            AttemptKind::Execute,
+            AttemptKind::Probe,
+            AttemptKind::Execute
+        ]
+    );
+}
+
+#[test]
+fn lost_response_indeterminate_probe_does_not_retry() {
+    // Protects "retry only when it is safe" (Section 2.3). If the probe cannot
+    // tell applied from absent, dispatch must not send the mutation again.
+    // Setup: execute reports a connection reset and the probe stays indeterminate.
+    // Success: one execute, one probe, the step stays PENDING (so a later
+    // recovery can probe it), and the undo stays pending.
+    let (mut log, run_id) = open_lost_response_log("indeterminate");
+    let adapter = LostResponseAdapter::new(LostResponseScript::ProbeIndeterminate);
+    let token = "token_lost_unknown";
+
+    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+
+    assert_eq!(adapter.executes.borrow().len(), 1);
+    assert_eq!(*adapter.probes.borrow(), 1);
+    assert!(matches!(
+        dispatched.output,
+        Err(AdapterError::Execution { .. })
+    ));
+    assert!(matches!(
+        dispatched.compensation,
+        CompensationStatus::Pending(_)
+    ));
+
+    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Pending);
+    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    assert_eq!(
+        attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        vec![AttemptKind::Execute, AttemptKind::Probe]
+    );
+}

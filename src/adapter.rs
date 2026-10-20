@@ -16,6 +16,8 @@
 //!    pending, before any I/O (Debt-005).
 //! 4. Adapter maps the token onto the wire with [`ResourceAdapter::inject_idempotency_token`].
 //! 5. Adapter performs the side-effect with [`ResourceAdapter::execute`].
+//!    If that outcome is unknown, the runtime probes before any retry and may
+//!    execute once more with the same token.
 //! 6. The runtime completes the pending undo with
 //!    [`ResourceAdapter::resolve_compensation`], from the response or a probe.
 

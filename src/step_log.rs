@@ -147,6 +147,21 @@ pub trait StepSink {
         let _ = (run_id, step_id, output);
         Ok(())
     }
+
+    /// Append one execute or probe row for a step that [`Self::begin_step`] wrote.
+    ///
+    /// The in-memory compensation stack no-ops. [`StepLog`] writes `step_attempts`.
+    fn append_attempt(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        kind: AttemptKind,
+        http_status: Option<u16>,
+        outcome: Option<&Value>,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        let _ = (run_id, step_id, kind, http_status, outcome);
+        Ok(())
+    }
 }
 
 impl StepSink for crate::compensation::CompensationStack {}
@@ -181,6 +196,19 @@ impl StepSink for StepLog {
                 .fail_step(run_id, step_id, &format!("{error:?}"))
                 .map_err(step_log_adapter_error),
         }
+    }
+
+    fn append_attempt(
+        &self,
+        run_id: RunId,
+        step_id: StepId,
+        kind: AttemptKind,
+        http_status: Option<u16>,
+        outcome: Option<&Value>,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        self.record_attempt(run_id, step_id, kind, http_status, outcome)
+            .map(|_| ())
+            .map_err(step_log_adapter_error)
     }
 }
 

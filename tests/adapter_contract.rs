@@ -7,11 +7,11 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 
 use agent_runtime::{
-    dispatch, resolve_compensation, resolve_resource_urn, stamp_idempotency_token,
-    stamp_standard_http_headers, verify_dispatch_invariants, AdapterError, CompensationEntry,
-    CompensationError, CompensationHandle, CompensationLog, CompensationStack, CompensationStatus,
-    DispatchEnvelope, Dispatched, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter,
-    StepSink, VerifiedEnvelope, HTTP_IDEMPOTENCY_KEY_HEADER,
+    dispatch, resolve_resource_urn, stamp_idempotency_token, stamp_standard_http_headers,
+    verify_dispatch_invariants, AdapterError, CompensationEntry, CompensationError,
+    CompensationHandle, CompensationLog, CompensationStack, CompensationStatus, DispatchEnvelope,
+    Dispatched, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter, StepSink,
+    VerifiedEnvelope, HTTP_IDEMPOTENCY_KEY_HEADER,
 };
 use serde_json::{json, Value};
 
@@ -475,7 +475,12 @@ fn dispatch_stops_when_inject_fails() {
 }
 
 #[test]
-fn dropped_response_keeps_envelope_for_probe() {
+fn dropped_response_is_reconciled_without_a_second_charge() {
+    // Protects lost-response reconciliation inside dispatch. A dropped execute
+    // that already applied is probed by the runtime and returned as success.
+    // The caller does not probe, and the charge exists once.
+    // Setup: the adapter applies the charge, then reports a connection reset.
+    // Success: one remote record, and the tool result is that record.
     let adapter = MemoryAdapter::dropping_responses();
     let dispatched = run_dispatch(
         &adapter,
@@ -484,12 +489,8 @@ fn dropped_response_keeps_envelope_for_probe() {
         "tok-6",
     )
     .unwrap();
-    assert!(matches!(
-        dispatched.output,
-        Err(AdapterError::Execution { .. })
-    ));
-    let probe = adapter.verification_probe(dispatched.envelope.envelope());
-    assert_eq!(probe.outcome, ProbeOutcome::Applied);
+    assert_eq!(dispatched.output.unwrap(), json!({"id": "ch_tok-6"}));
+    assert_eq!(adapter.remote.borrow().len(), 1);
 }
 
 #[test]
@@ -594,24 +595,21 @@ fn read_only_dispatch_registers_no_compensation() {
 }
 
 #[test]
-fn indeterminate_outcome_leaves_compensation_pending_until_probe_resolves_it() {
+fn dropped_response_resolves_compensation_from_the_probe() {
+    // Protects Debt-005 after a lost response: dispatch probes, and when the
+    // action applied it completes the pending undo from the probe state.
+    // Setup: execute applies the charge and drops the response.
+    // Success: the stack holds one resolved undo for that charge, and no
+    // second charge was created.
     let adapter = MemoryAdapter::dropping_responses();
     let mut stack = CompensationStack::new();
     let dispatched = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-11").unwrap();
-    let CompensationStatus::Pending(pending) = &dispatched.compensation else {
-        panic!("expected pending, got {:?}", dispatched.compensation);
+    let CompensationStatus::Resolved(handle) = &dispatched.compensation else {
+        panic!("expected resolved, got {:?}", dispatched.compensation);
     };
-    assert!(matches!(
-        stack.get("tok-11"),
-        Some(CompensationEntry::Pending(_))
-    ));
-
-    let probe = adapter.verification_probe(dispatched.envelope.envelope());
-    assert_eq!(probe.outcome, ProbeOutcome::Applied);
-    let handle =
-        resolve_compensation(&adapter, &mut stack, pending, &probe.provider_state).unwrap();
     assert_eq!(handle.payload, json!({"id": "ch_tok-11"}));
     assert_eq!(stack.pending().count(), 0);
+    assert_eq!(adapter.remote.borrow().len(), 1);
 }
 
 #[test]

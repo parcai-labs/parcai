@@ -1,17 +1,49 @@
 ---
-description: Test-driven development for the Rust runtime
+description: Dual-track TDD for the Rust runtime
 alwaysApply: true
 ---
 
 # Runtime TDD
 
-When changing the Rust runtime (`src/**/*.rs`, `tests/**/*.rs`):
+Dual-track (double-loop) TDD. Track 1 and Track 2 nest: one outer failure scenario, then the smallest inner red-green that makes it pass, then the next scenario. They are not waterfall phases.
 
-1. Write or extend a failing test first. Run it and confirm it fails for the reason you expect.
-2. Write the minimum production code to make that test pass.
-3. Run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before claiming the work is done.
-4. Do not start with production code and add tests afterward.
+Inner-loop production code is the Rust runtime (`src/**/*.rs`, `tests/**/*.rs`). Do not start a greenfield `tests/failure_benchmark.rs`. The pain-side / vanilla outer stories already live in `demos/vanilla/` (owner 2026-10-19).
+
+## Track 1 (outer loop)
+
+One ADR-003 scenario at a time. **Build on `demos/vanilla/`** (existing offline tests and scripted/live drivers). Do not start a second suite from scratch.
+
+ADR-003 map:
+
+1. Blind duplicate charges — already the Stripe vanilla demo + `demos/vanilla/tests/test_offline.py`
+2. Lost connection / indeterminate state (Two Generals)
+3. Uncompensated side-effects (LIFO rollback)
+4. HTTP 429 rate-limit storm
+5. Adversarial breakout (mock socket / path-traversal adapter)
+6. Prompt-injection pivot with destructive fence (mock `drop_table` or AWS terminate)
+
+The vanilla package is an untrusted client (ADR-001). It shows the failure without the runtime. The matching runtime assertion (probe, no duplicate execute, BLOCKED, LIFO) is a Track 2 test against `dispatch()` in `tests/` (or in-module), using mock adapters. Do not invent a second kernel type, a Tokio IPC loop, or an HTTP interceptor.
+
+No live model until Debt-007 is pinned, except the existing vanilla live-agent path which is a demo default, not the benchmark pin.
+
+## Track 2 (inner loop)
+
+For that one outer scenario, drive production code with the smallest red-green:
+
+1. Write or extend one failing test (in-module `#[cfg(test)]` or `tests/` integration). Run it and confirm it fails for the reason you expect (**red**).
+2. Write the minimum production code to make that test pass (**green**).
+3. Refactor only while tests stay green. Do not start with production code and add tests afterward.
+
+Repeat until the Track 1 story is covered on both sides (vanilla still fails without the runtime; runtime test is green). Then run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before claiming the work is done. If `demos/vanilla/**` changed: `pytest -q` in `demos/vanilla` (offline; no secrets).
+
+Keep using the modules that exist: `src/adapter.rs`, `src/dispatch.rs`, `src/hashing.rs`, `src/step_log.rs`, `src/compensation.rs`. Do not scaffold parallel files (`src/traits.rs`, `src/wal.rs`, `KernelRuntime`) for a test that can import these.
+
+Property tests are optional and only for math contracts (canonical JSON / hashing). They do not replace the outer scenario.
+
+## Comments
 
 Each test gets a short English comment at the top stating: what invariant or ADR it protects, what the setup is, and what success looks like. The owner does not read Rust fluently; comments are for them, not for the compiler.
 
-This does not apply to the vanilla demo (`demos/vanilla/**`) unless the owner says so.
+## Catch-up
+
+Work already shipped (SPI, hashing, step log, lost-response loop) is not rewritten. A later vanilla or `tests/` case may only lock it.

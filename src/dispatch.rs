@@ -4,10 +4,16 @@ use serde_json::Value;
 
 use crate::adapter::{
     stamp_idempotency_token, verify_dispatch_invariants, AdapterError, CompensationHandle,
-    DispatchEnvelope, PendingCompensation, ResourceAdapter, VerifiedEnvelope,
+    DispatchEnvelope, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter,
+    VerifiedEnvelope,
 };
 use crate::compensation::{resolve_compensation, CompensationLog};
-use crate::step_log::{StepInsert, StepSink};
+use crate::hashing::{RunId, StepId};
+use crate::step_log::{AttemptKind, StepInsert, StepSink};
+
+/// First send, plus one ghost retry after a probe reports the action absent.
+/// Repeated transport storms (for example HTTP 429) are a later benchmark case.
+const LOST_RESPONSE_MAX_EXECUTES: u32 = 2;
 
 /// State of the undo for a dispatched call.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,10 +22,11 @@ pub enum CompensationStatus {
     NotRequired,
     /// Completed and ready for rollback.
     Resolved(CompensationHandle),
-    /// Execution's outcome is unknown, so the entry stays pending. Probe, then
-    /// resolve it with the probe's `provider_state` or discard it if the action
-    /// never applied.
+    /// Execution's outcome is unknown, so the entry stays pending. A later probe
+    /// resolves it from `provider_state`, or discards it if the action never applied.
     Pending(PendingCompensation),
+    /// The probe found the action never applied, so there is nothing to undo.
+    Discarded(PendingCompensation),
     /// The call executed but the adapter could not complete the undo. The entry
     /// stays pending and needs attention before rollback can cover it.
     Unresolved {
@@ -43,12 +50,20 @@ pub struct Dispatched {
 /// `step` is `Some`), register compensation, inject, execute, mark the step
 /// COMMITTED or FAILED, resolve compensation.
 ///
+/// If `execute` returns [`AdapterError::Execution`], the outcome is unknown.
+/// Dispatch probes by the same idempotency token before any retry, appends
+/// `step_attempts` rows, and ghost-retries at most once when the probe says
+/// the action never applied. A probe that finds the action applied commits
+/// that state and does not send again. An indeterminate probe does not retry
+/// and leaves the step PENDING. The harness is not asked to replan the blip.
+///
 /// For side-effecting calls the pending compensation is recorded in `log`
 /// before any provider I/O; if it cannot be described or recorded, the call is
 /// rejected (fail closed).
 ///
 /// An outer `Err` means the envelope was rejected before any provider I/O.
-/// An inner `Err` in [`Dispatched::output`] means execution was attempted.
+/// An inner `Err` in [`Dispatched::output`] means execution was attempted and
+/// not reconciled.
 pub fn dispatch<A, L>(
     adapter: &A,
     log: &mut L,
@@ -104,27 +119,74 @@ where
         }
         return Err(error);
     }
-    let output = adapter.execute(&verified);
 
-    if let Some((run_id, step_id)) = recorded_step {
-        log.finish_step(run_id, step_id, &output)?;
-    }
-
-    let compensation = match (pending, &output) {
-        (None, _) => CompensationStatus::NotRequired,
-        (Some(pending), Ok(response)) => {
-            match resolve_compensation(adapter, log, &pending, response) {
-                Ok(handle) => CompensationStatus::Resolved(handle),
-                Err(error) => CompensationStatus::Unresolved { pending, error },
-            }
-        }
-        (Some(pending), Err(_)) => CompensationStatus::Pending(pending),
-    };
+    let (output, compensation) =
+        recover_lost_response(adapter, log, &verified, pending, recorded_step)?;
     Ok(Dispatched {
         envelope: verified,
         output,
         compensation,
     })
+}
+
+/// Execute, and when the outcome is unknown, probe before deciding to retry.
+fn recover_lost_response<A, L>(
+    adapter: &A,
+    log: &mut L,
+    verified: &VerifiedEnvelope,
+    pending: Option<PendingCompensation>,
+    step: Option<(RunId, StepId)>,
+) -> Result<(Result<Value, AdapterError>, CompensationStatus), AdapterError>
+where
+    A: ResourceAdapter + ?Sized,
+    L: CompensationLog + StepSink + ?Sized,
+{
+    let mut pending = pending;
+    for attempt in 1..=LOST_RESPONSE_MAX_EXECUTES {
+        let output = adapter.execute(verified);
+        note_execute(log, step, &output)?;
+        match output {
+            Ok(response) => {
+                let compensation = settle_success(adapter, log, pending.take(), &response);
+                let output = Ok(response);
+                finish_recorded_step(log, step, &output)?;
+                return Ok((output, compensation));
+            }
+            Err(error @ AdapterError::Execution { .. }) => {
+                let probe = adapter.verification_probe(verified.envelope());
+                note_probe(log, step, &probe)?;
+                match probe.outcome {
+                    ProbeOutcome::Applied => {
+                        let response = probe.provider_state;
+                        let compensation = settle_success(adapter, log, pending.take(), &response);
+                        let output = Ok(response);
+                        finish_recorded_step(log, step, &output)?;
+                        return Ok((output, compensation));
+                    }
+                    ProbeOutcome::Absent if attempt < LOST_RESPONSE_MAX_EXECUTES => {
+                        // Same envelope, same token. Compensation stays recorded.
+                    }
+                    ProbeOutcome::Absent => {
+                        let compensation = discard_pending(log, pending.take());
+                        let output = Err(error);
+                        finish_recorded_step(log, step, &output)?;
+                        return Ok((output, compensation));
+                    }
+                    ProbeOutcome::Indeterminate => {
+                        let compensation = leave_pending(pending.take());
+                        return Ok((Err(error), compensation));
+                    }
+                }
+            }
+            Err(error) => {
+                let compensation = leave_pending(pending.take());
+                let output = Err(error);
+                finish_recorded_step(log, step, &output)?;
+                return Ok((output, compensation));
+            }
+        }
+    }
+    unreachable!("each lost-response attempt returns or ghost-retries");
 }
 
 fn record_pending_compensation<A, L>(
@@ -148,4 +210,99 @@ where
             detail: format!("{e:?}"),
         })?;
     Ok(pending)
+}
+
+fn settle_success<A, L>(
+    adapter: &A,
+    log: &mut L,
+    pending: Option<PendingCompensation>,
+    response: &Value,
+) -> CompensationStatus
+where
+    A: ResourceAdapter + ?Sized,
+    L: CompensationLog + ?Sized,
+{
+    match pending {
+        None => CompensationStatus::NotRequired,
+        Some(pending) => match resolve_compensation(adapter, log, &pending, response) {
+            Ok(handle) => CompensationStatus::Resolved(handle),
+            Err(error) => CompensationStatus::Unresolved { pending, error },
+        },
+    }
+}
+
+fn discard_pending<L>(log: &mut L, pending: Option<PendingCompensation>) -> CompensationStatus
+where
+    L: CompensationLog + ?Sized,
+{
+    match pending {
+        None => CompensationStatus::NotRequired,
+        Some(pending) => {
+            let _ = log.discard(&pending.action_token);
+            CompensationStatus::Discarded(pending)
+        }
+    }
+}
+
+fn leave_pending(pending: Option<PendingCompensation>) -> CompensationStatus {
+    match pending {
+        Some(pending) => CompensationStatus::Pending(pending),
+        None => CompensationStatus::NotRequired,
+    }
+}
+
+fn finish_recorded_step<L>(
+    log: &L,
+    step: Option<(RunId, StepId)>,
+    output: &Result<Value, AdapterError>,
+) -> Result<(), AdapterError>
+where
+    L: StepSink + ?Sized,
+{
+    if let Some((run_id, step_id)) = step {
+        log.finish_step(run_id, step_id, output)?;
+    }
+    Ok(())
+}
+
+fn note_execute<L>(
+    log: &L,
+    step: Option<(RunId, StepId)>,
+    output: &Result<Value, AdapterError>,
+) -> Result<(), AdapterError>
+where
+    L: StepSink + ?Sized,
+{
+    let Some((run_id, step_id)) = step else {
+        return Ok(());
+    };
+    let outcome = match output {
+        Ok(value) => value.clone(),
+        Err(error) => serde_json::json!({ "error": format!("{error:?}") }),
+    };
+    log.append_attempt(run_id, step_id, AttemptKind::Execute, None, Some(&outcome))
+}
+
+fn note_probe<L>(
+    log: &L,
+    step: Option<(RunId, StepId)>,
+    probe: &ProbeResult,
+) -> Result<(), AdapterError>
+where
+    L: StepSink + ?Sized,
+{
+    let Some((run_id, step_id)) = step else {
+        return Ok(());
+    };
+    let outcome_label = match probe.outcome {
+        ProbeOutcome::Absent => "absent",
+        ProbeOutcome::Applied => "applied",
+        ProbeOutcome::Indeterminate => "indeterminate",
+    };
+    let outcome = serde_json::json!({
+        "outcome": outcome_label,
+        "provider_state": probe.provider_state,
+        "detail": probe.detail,
+    });
+    log.append_attempt(run_id, step_id, AttemptKind::Probe, None, Some(&outcome))
 }
