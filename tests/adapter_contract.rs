@@ -27,6 +27,8 @@ struct MemoryAdapter {
     bare_response: bool,
     /// Register a compensation keyed by the wrong token.
     bad_action_token: bool,
+    /// The operation has no inverse, such as sending an email.
+    irreversible: bool,
 }
 
 impl MemoryAdapter {
@@ -37,6 +39,14 @@ impl MemoryAdapter {
             urn_override: None,
             bare_response: false,
             bad_action_token: false,
+            irreversible: false,
+        }
+    }
+
+    fn irreversible() -> Self {
+        Self {
+            irreversible: true,
+            ..Self::new()
         }
     }
 
@@ -145,6 +155,12 @@ impl ResourceAdapter for MemoryAdapter {
         &self,
         envelope: &DispatchEnvelope,
     ) -> Result<PendingCompensation, AdapterError> {
+        if self.irreversible {
+            return Err(AdapterError::Irreversible {
+                adapter_id: self.adapter_id().to_string(),
+                operation: envelope.operation.clone(),
+            });
+        }
         let token = envelope
             .idempotency_token()
             .ok_or(AdapterError::MissingIdempotencyToken {
@@ -581,6 +597,27 @@ fn dispatch_rejects_a_compensation_keyed_by_the_wrong_token() {
     let err = run_dispatch(&adapter, &mut stack, charge_envelope(), "tok-9").unwrap_err();
     assert!(matches!(err, AdapterError::CompensationNotRecorded { .. }));
     assert!(adapter.remote.borrow().is_empty());
+    assert!(stack.entries().is_empty());
+}
+
+#[test]
+fn irreversible_call_is_dispatched_with_nothing_to_unwind() {
+    // Protects the 2026-10-22 decision that a missing inverse must not block
+    // the call. Sending an email has no undo. Human approval stays in the harness.
+    // Setup: the adapter reports the operation irreversible.
+    // Success: the provider has the send, and the compensation stack is empty.
+    let adapter = MemoryAdapter::irreversible();
+    let mut stack = CompensationStack::new();
+    let envelope = DispatchEnvelope::new(
+        "memory",
+        "send_email",
+        "mail/outbox",
+        json!({"to": "a@example.com"}),
+    );
+    let dispatched = run_dispatch(&adapter, &mut stack, envelope, "tok-email").unwrap();
+    assert!(dispatched.output.is_ok());
+    assert_eq!(dispatched.compensation, CompensationStatus::Irreversible);
+    assert_eq!(adapter.remote.borrow().len(), 1);
     assert!(stack.entries().is_empty());
 }
 

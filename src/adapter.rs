@@ -64,10 +64,18 @@ pub enum AdapterError {
         adapter_id: String,
         detail: String,
     },
-    /// The pending compensation could not be recorded, so the call was not
-    /// dispatched. Fails closed: no side effect without a recorded undo.
+    /// A real undo could not be recorded, so the call was not dispatched.
+    /// An operation with no inverse is [`AdapterError::Irreversible`] and is
+    /// still dispatched.
     CompensationNotRecorded {
         detail: String,
+    },
+    /// The operation has no inverse, such as sending an email. The call is
+    /// dispatched, and nothing is put on the compensation stack. Human
+    /// approval stays in the harness.
+    Irreversible {
+        adapter_id: String,
+        operation: String,
     },
     /// The adapter could not complete a pending compensation from the response
     /// or probe state. The entry stays pending; do not guess an identifier.
@@ -274,8 +282,9 @@ pub trait ResourceAdapter {
     /// Called by the runtime for side-effecting calls, after the guard and
     /// before any I/O, so it cannot depend on provider-assigned identifiers.
     /// Set `action_token` to the envelope's idempotency token. Must not execute
-    /// the inverse operation, and must return an error rather than guess when
-    /// no inverse exists; the runtime then does not dispatch.
+    /// the inverse operation. When no inverse exists, return
+    /// [`AdapterError::Irreversible`] rather than guessing one. The runtime
+    /// still dispatches that call and records no undo.
     fn register_compensation(
         &self,
         envelope: &DispatchEnvelope,

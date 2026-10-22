@@ -33,6 +33,14 @@ pub enum CompensationStatus {
         pending: PendingCompensation,
         error: AdapterError,
     },
+    /// The call is irreversible. Nothing was recorded to unwind.
+    Irreversible,
+}
+
+/// What to do with the undo for this call.
+enum UndoSlot {
+    Pending(PendingCompensation),
+    Irreversible,
 }
 
 /// An envelope that reached [`ResourceAdapter::execute`], with its outcome.
@@ -58,8 +66,8 @@ pub struct Dispatched {
 /// and leaves the step PENDING. The harness is not asked to replan the blip.
 ///
 /// For side-effecting calls the pending compensation is recorded in `log`
-/// before any provider I/O; if it cannot be described or recorded, the call is
-/// rejected (fail closed).
+/// before any provider I/O. An operation with no inverse is dispatched and
+/// records nothing. If a real undo cannot be recorded, the call is rejected.
 ///
 /// An outer `Err` means the envelope was rejected before any provider I/O.
 /// An inner `Err` in [`Dispatched::output`] means execution was attempted and
@@ -93,9 +101,9 @@ where
         None
     };
 
-    let pending = if verified.envelope().side_effecting {
-        match record_pending_compensation(adapter, log, &verified) {
-            Ok(pending) => Some(pending),
+    let undo = if verified.envelope().side_effecting {
+        match plan_undo(adapter, log, &verified) {
+            Ok(undo) => Some(undo),
             Err(error) => {
                 if let Some((run_id, step_id)) = recorded_step {
                     let failed: Result<Value, AdapterError> = Err(error.clone());
@@ -110,7 +118,7 @@ where
 
     if let Err(error) = adapter.inject_idempotency_token(&mut verified) {
         // No I/O happened, so there is nothing to undo.
-        if let Some(pending) = &pending {
+        if let Some(UndoSlot::Pending(pending)) = &undo {
             let _ = log.discard(&pending.action_token);
         }
         if let Some((run_id, step_id)) = recorded_step {
@@ -121,7 +129,7 @@ where
     }
 
     let (output, compensation) =
-        recover_lost_response(adapter, log, &verified, pending, recorded_step)?;
+        recover_lost_response(adapter, log, &verified, undo, recorded_step)?;
     Ok(Dispatched {
         envelope: verified,
         output,
@@ -134,20 +142,20 @@ fn recover_lost_response<A, L>(
     adapter: &A,
     log: &mut L,
     verified: &VerifiedEnvelope,
-    pending: Option<PendingCompensation>,
+    undo: Option<UndoSlot>,
     step: Option<(RunId, StepId)>,
 ) -> Result<(Result<Value, AdapterError>, CompensationStatus), AdapterError>
 where
     A: ResourceAdapter + ?Sized,
     L: CompensationLog + StepSink + ?Sized,
 {
-    let mut pending = pending;
+    let mut undo = undo;
     for attempt in 1..=LOST_RESPONSE_MAX_EXECUTES {
         let output = adapter.execute(verified);
         note_execute(log, step, &output)?;
         match output {
             Ok(response) => {
-                let compensation = settle_success(adapter, log, pending.take(), &response);
+                let compensation = settle_success(adapter, log, undo.take(), &response);
                 let output = Ok(response);
                 finish_recorded_step(log, step, &output)?;
                 return Ok((output, compensation));
@@ -158,7 +166,7 @@ where
                 match probe.outcome {
                     ProbeOutcome::Applied => {
                         let response = probe.provider_state;
-                        let compensation = settle_success(adapter, log, pending.take(), &response);
+                        let compensation = settle_success(adapter, log, undo.take(), &response);
                         let output = Ok(response);
                         finish_recorded_step(log, step, &output)?;
                         return Ok((output, compensation));
@@ -167,19 +175,19 @@ where
                         // Same envelope, same token. Compensation stays recorded.
                     }
                     ProbeOutcome::Absent => {
-                        let compensation = discard_pending(log, pending.take());
+                        let compensation = discard_pending(log, undo.take());
                         let output = Err(error);
                         finish_recorded_step(log, step, &output)?;
                         return Ok((output, compensation));
                     }
                     ProbeOutcome::Indeterminate => {
-                        let compensation = leave_pending(pending.take());
+                        let compensation = leave_pending(undo.take());
                         return Ok((Err(error), compensation));
                     }
                 }
             }
             Err(error) => {
-                let compensation = leave_pending(pending.take());
+                let compensation = leave_pending(undo.take());
                 let output = Err(error);
                 finish_recorded_step(log, step, &output)?;
                 return Ok((output, compensation));
@@ -189,17 +197,21 @@ where
     unreachable!("each lost-response attempt returns or ghost-retries");
 }
 
-fn record_pending_compensation<A, L>(
+fn plan_undo<A, L>(
     adapter: &A,
     log: &mut L,
     verified: &VerifiedEnvelope,
-) -> Result<PendingCompensation, AdapterError>
+) -> Result<UndoSlot, AdapterError>
 where
     A: ResourceAdapter + ?Sized,
     L: CompensationLog + ?Sized,
 {
     let envelope = verified.envelope();
-    let pending = adapter.register_compensation(envelope)?;
+    let pending = match adapter.register_compensation(envelope) {
+        Ok(pending) => pending,
+        Err(AdapterError::Irreversible { .. }) => return Ok(UndoSlot::Irreversible),
+        Err(error) => return Err(error),
+    };
     if Some(pending.action_token.as_str()) != envelope.idempotency_token() {
         return Err(AdapterError::CompensationNotRecorded {
             detail: "action_token must equal the envelope's idempotency token".into(),
@@ -209,44 +221,49 @@ where
         .map_err(|e| AdapterError::CompensationNotRecorded {
             detail: format!("{e:?}"),
         })?;
-    Ok(pending)
+    Ok(UndoSlot::Pending(pending))
 }
 
 fn settle_success<A, L>(
     adapter: &A,
     log: &mut L,
-    pending: Option<PendingCompensation>,
+    undo: Option<UndoSlot>,
     response: &Value,
 ) -> CompensationStatus
 where
     A: ResourceAdapter + ?Sized,
     L: CompensationLog + ?Sized,
 {
-    match pending {
+    match undo {
         None => CompensationStatus::NotRequired,
-        Some(pending) => match resolve_compensation(adapter, log, &pending, response) {
-            Ok(handle) => CompensationStatus::Resolved(handle),
-            Err(error) => CompensationStatus::Unresolved { pending, error },
-        },
+        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
+        Some(UndoSlot::Pending(pending)) => {
+            match resolve_compensation(adapter, log, &pending, response) {
+                Ok(handle) => CompensationStatus::Resolved(handle),
+                Err(error) => CompensationStatus::Unresolved { pending, error },
+            }
+        }
     }
 }
 
-fn discard_pending<L>(log: &mut L, pending: Option<PendingCompensation>) -> CompensationStatus
+fn discard_pending<L>(log: &mut L, undo: Option<UndoSlot>) -> CompensationStatus
 where
     L: CompensationLog + ?Sized,
 {
-    match pending {
+    match undo {
         None => CompensationStatus::NotRequired,
-        Some(pending) => {
+        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
+        Some(UndoSlot::Pending(pending)) => {
             let _ = log.discard(&pending.action_token);
             CompensationStatus::Discarded(pending)
         }
     }
 }
 
-fn leave_pending(pending: Option<PendingCompensation>) -> CompensationStatus {
-    match pending {
-        Some(pending) => CompensationStatus::Pending(pending),
+fn leave_pending(undo: Option<UndoSlot>) -> CompensationStatus {
+    match undo {
+        Some(UndoSlot::Pending(pending)) => CompensationStatus::Pending(pending),
+        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
         None => CompensationStatus::NotRequired,
     }
 }
