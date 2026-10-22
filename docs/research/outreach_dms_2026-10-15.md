@@ -41,3 +41,23 @@ Post these as a reply on the thread where they already commented, so the message
 ## Log
 
 Track each contact: name, channel, date sent, reply, answers to questions 1, 4, and 7 from `use_case_scan_2026-10-15.md`.
+
+## 2026-10-20 call list (drafts only, nothing sent)
+
+Cutoff is one year before 20 October 2026. Order is newest failure note first. Same ground rules as above. Do not mention a price in the first message.
+
+**1. Darshan Turakhia — LinkedIn DM** (`linkedin.com/in/darshan-turakhia`). He posts the engineering stories there. Use the blog contact only if the DM is closed.
+
+> Hi Darshan, I read the 22 September postmortem where a timed-out refund tool issued 41 duplicate refunds. I'm researching that failure, not pitching a product. Was that agent one you operate, and how long did the idempotency key and hourly check take to build? A short reply or 15 minutes is enough, and I'll share what I hear from other teams.
+
+**2. Matthew Miller, BridgeMind — X DM** to @bridgemindai, the account that posted the incident. LinkedIn (`linkedin.com/in/matthew-miller-bm`) if X DMs are closed.
+
+> Hi Matthew, I read your July post about the agent that canceled every Stripe subscription in about seven seconds. I'm researching what teams change after an irreversible billing write, not pitching a product. What did you change first, and would you have accepted a gate that held the Stripe key and required sign-off before a cancel? A short reply or 15 minutes is enough.
+
+**3. Jer Crane, PocketOS — X DM** to @lifeof_jer. That is where he published the account and where press reached him.
+
+> Hi Jer, I read your April account of the nine-second Railway deletion. I'm researching what teams change after an agent makes a production write it cannot undo. What did you change first, and was there anything you would have paid for that week to block the call? A short reply or 15 minutes is enough, and I'll share what I learn from other teams.
+
+**4. Alexey Grigorev, DataTalks.Club — LinkedIn DM** (`linkedin.com/in/agrigorev`). He already answered the public thread. A DM is the right place for the "would you have kept it" question. Do not post this as a comment.
+
+> Hi Alexey, I read your February write-up of the Terraform destroy, including that you now keep destructive commands yourself. I'm researching whether a sign-off gate would have changed that. Would you have kept the agent on Terraform if destroy required an out-of-band approval, or was the lesson that it should have no path to production? A short reply or 15 minutes is enough, and I'll share notes back.
