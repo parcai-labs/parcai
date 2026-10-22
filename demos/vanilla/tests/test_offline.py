@@ -119,3 +119,21 @@ def test_model_sees_the_real_exception_text(fake_stripe, style):
     assert "may or may not" not in seen
     expected = "APIConnectionError" if style == "sdk" else "TimeoutError"
     assert expected in seen
+
+
+def test_chosen_rewind_leaves_the_later_writes_in_place():
+    # The agent's memory goes back to the first step. The providers keep all five writes.
+    from vanilla_demo.rewind_gap import ExternalWorld, chosen_rewind
+
+    memory, resources = chosen_rewind(ExternalWorld())
+    assert len(memory) == 1
+    assert [item[0] for item in resources] == ["aws", "stripe", "github", "jira", "slack"]
+
+
+def test_terminal_dropoff_leaves_every_write_in_place():
+    # The agent dies after the writes. Nothing removes them.
+    from vanilla_demo.rewind_gap import ExternalWorld, terminal_dropoff
+
+    memory, resources = terminal_dropoff(ExternalWorld())
+    assert memory == []
+    assert len(resources) == 5
