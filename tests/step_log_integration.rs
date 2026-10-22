@@ -455,6 +455,8 @@ enum LostResponseScript {
     AppliedThenDrop,
     /// First execute never applies. A later execute with the same token succeeds.
     AbsentThenSucceed,
+    /// Both executes fail without applying; both probes confirm absence.
+    AlwaysAbsent,
     /// Execute fails and the probe cannot tell whether it applied.
     ProbeIndeterminate,
 }
@@ -513,7 +515,7 @@ impl ResourceAdapter for LostResponseAdapter {
                     Ok(state)
                 }
             }
-            LostResponseScript::ProbeIndeterminate => dropped,
+            LostResponseScript::AlwaysAbsent | LostResponseScript::ProbeIndeterminate => dropped,
         }
     }
 
@@ -534,7 +536,7 @@ impl ResourceAdapter for LostResponseAdapter {
                     detail: String::new(),
                 }
             }
-            LostResponseScript::AbsentThenSucceed => {
+            LostResponseScript::AbsentThenSucceed | LostResponseScript::AlwaysAbsent => {
                 ProbeResult::new(ProbeOutcome::Absent, resource_ref)
             }
             LostResponseScript::ProbeIndeterminate => ProbeResult {
@@ -718,6 +720,69 @@ fn lost_response_absent_is_retried_once_with_the_same_token() {
             AttemptKind::Execute
         ]
     );
+}
+
+#[test]
+fn lost_response_double_absent_fails_and_discards_compensation() {
+    // Protects ADR-003 lost-response recovery and Debt-005 compensation timing.
+    // Setup: both sends fail without applying, and both probes confirm absence.
+    // Success: stop after one same-token retry, audit each send/probe, persist
+    // FAILED and DISCARDED, and leave no compensation to roll back.
+    let temp_dir = std::env::temp_dir().join(format!(
+        "agent_runtime_double_absent_{}",
+        uuid::Uuid::now_v7()
+    ));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("step_log.db");
+    let mut log = StepLog::open(&db_path).unwrap();
+    let run_id = RunId::new();
+    log.ensure_run(run_id, "cred_lost", None, None).unwrap();
+    let adapter = LostResponseAdapter::new(LostResponseScript::AlwaysAbsent);
+    let token = "token_double_absent";
+
+    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+
+    assert_eq!(
+        adapter.executes.borrow().as_slice(),
+        &[token.to_string(), token.to_string()]
+    );
+    assert_eq!(*adapter.probes.borrow(), 2);
+    assert!(matches!(
+        dispatched.output,
+        Err(AdapterError::Execution { .. })
+    ));
+    let CompensationStatus::Discarded(pending) = dispatched.compensation else {
+        panic!("expected discarded compensation");
+    };
+    assert_eq!(pending.action_token, token);
+
+    drop(log);
+    let log = StepLog::open(&db_path).unwrap();
+    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    assert_eq!(step.status, StepStatus::Failed);
+    assert_eq!(step.idempotency_token, token);
+    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    assert_eq!(
+        attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
+        vec![
+            AttemptKind::Execute,
+            AttemptKind::Probe,
+            AttemptKind::Execute,
+            AttemptKind::Probe,
+        ]
+    );
+    let reader = rusqlite::Connection::open(&db_path).unwrap();
+    let status: String = reader
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1",
+            [token],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "DISCARDED");
+    drop(reader);
+    drop(log);
+    fs::remove_dir_all(temp_dir).unwrap();
 }
 
 #[test]
