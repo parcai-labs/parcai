@@ -1,0 +1,6 @@
+{
+  "venvPath": "demos/vanilla",
+  "venv": ".venv",
+  "extraPaths": ["demos/vanilla"],
+  "include": ["demos/vanilla"]
+}
