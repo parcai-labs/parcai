@@ -950,6 +950,41 @@ impl StepLog {
         }
         Ok(out)
     }
+
+    fn link_compensation_to_step(&self, action_token: &str) -> Result<(), CompensationError> {
+        self.conn
+            .execute(
+                r#"
+                UPDATE compensations
+                SET run_id = (SELECT run_id FROM steps WHERE idempotency_token = ?1),
+                    step_id = (SELECT step_id FROM steps WHERE idempotency_token = ?1)
+                WHERE action_token = ?1
+                "#,
+                params![action_token],
+            )
+            .map_err(|e| CompensationError::Conflict {
+                action_token: format!("{e}"),
+            })?;
+        Ok(())
+    }
+
+    /// The undo ran. A later rewind skips this row.
+    pub fn mark_compensated(&self, action_token: &str) -> Result<(), StepLogError> {
+        let changed = self.conn.execute(
+            r#"
+            UPDATE compensations
+            SET status = 'COMPENSATED'
+            WHERE action_token = ?1 AND status = 'RESOLVED'
+            "#,
+            params![action_token],
+        )?;
+        if changed == 0 {
+            return Err(StepLogError::InvalidData(format!(
+                "compensation {action_token} was not resolved"
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl CompensationLog for StepLog {
@@ -1009,6 +1044,7 @@ impl CompensationLog for StepLog {
                     .map_err(|e| CompensationError::Conflict {
                         action_token: format!("{e}"),
                     })?;
+                self.link_compensation_to_step(&pending.action_token)?;
                 Ok(())
             }
             Some((status, ex_adapter, ex_op, ex_ref, ex_inv, ex_payload)) => {
@@ -1021,6 +1057,7 @@ impl CompensationLog for StepLog {
 
                 if matches_existing {
                     // Idempotent re-recording for same-step ghost retry succeeds
+                    self.link_compensation_to_step(&pending.action_token)?;
                     Ok(())
                 } else {
                     Err(CompensationError::Conflict {

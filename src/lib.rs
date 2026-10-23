@@ -7,6 +7,7 @@ pub mod adapter;
 pub mod compensation;
 pub mod dispatch;
 pub mod hashing;
+pub mod rewind;
 pub mod step_log;
 
 pub use adapter::{
@@ -23,6 +24,7 @@ pub use hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, CanonicalArgs,
     CanonicalJsonError, RunId, StepId,
 };
+pub use rewind::rewind_run;
 pub use step_log::{
     AttemptKind, DuplicateMatch, PolicyOutcome, StepAttemptRecord, StepInsert, StepLog,
     StepLogError, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
