@@ -9,6 +9,10 @@ license = "MIT"
 name = "agent_runtime"
 path = "src/lib.rs"
 
+[[bin]]
+name = "time-travel-kernel"
+path = "src/bin/time_travel_kernel.rs"
+
 [dependencies]
 rusqlite = { version = "0.32", features = ["bundled"] }
 ryu-js = "1.0.3"
