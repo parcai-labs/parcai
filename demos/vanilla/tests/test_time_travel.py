@@ -1,9 +1,9 @@
 """LangGraph time-travel trap. Offline, no model, no cloud account.
 
 The graph pauses before Slack, then rewinds to the first step and asks for
-a larger instance. The first test is the failure: the original instance and
-DNS record are still there. The second test is the same rewind through the
-runtime, which must remove them before the graph continues.
+a larger instance. Both tests are the failure: the original instance and
+DNS record are still there. The runtime no longer unwinds because the graph
+asked. The operator runs `parcai unwind`.
 """
 
 from __future__ import annotations
@@ -33,9 +33,12 @@ def test_langgraph_rewind_leaves_the_instance_and_dns_record():
     # to the first step and re-runs. Success for this failure demo: the original
     # t3.micro instance and its DNS record are still in the provider world, and
     # Slack was never sent.
-    resources = run_until_slack_pause(LocalCloud(), rewind=False)
+    resources = run_until_slack_pause(LocalCloud())
     assert "t3.micro" in _ec2_types(resources)
     assert "t3.large" in _ec2_types(resources)
+    assert resources["dns"][0]["value"] == resources["ec2"][0]["private_ip"]
+    assert resources["dns"][1]["value"] == resources["ec2"][1]["private_ip"]
+    assert resources["dns"][0]["value"] != resources["dns"][1]["value"]
     assert len(resources["dns"]) == 2
     assert resources["slack"] == []
 
@@ -58,17 +61,16 @@ def kernel_binary() -> Path:
     return binary
 
 
-def test_runtime_rewind_removes_the_instance_and_dns_record(kernel_binary: Path):
-    # Same LangGraph rewind, with the tools hosted by the runtime. The shim
-    # maps the checkpoint before step 1 onto runtime step 0 and asks for a
-    # rewind. Success: the t3.micro instance and its DNS record are gone, the
-    # new t3.large instance and one DNS record exist, and Slack was not sent.
+def test_graph_rewind_leaves_runtime_resources_in_place(kernel_binary: Path):
+    # Tools go through the runtime, and LangGraph still rewinds its own
+    # checkpoint. The graph does not ask the runtime to unwind. Success: the
+    # original instance and DNS record are still there beside the new ones.
     cloud = RuntimeCloud(kernel_binary)
     try:
-        resources = run_until_slack_pause(cloud, rewind=True)
+        resources = run_until_slack_pause(cloud)
     finally:
         cloud.close()
-    assert _ec2_types(resources) == ["t3.large"]
-    assert len(resources["dns"]) == 1
-    assert resources["dns"][0]["instance_id"] == resources["ec2"][0]["id"]
+    assert "t3.micro" in _ec2_types(resources)
+    assert "t3.large" in _ec2_types(resources)
+    assert len(resources["dns"]) == 2
     assert resources["slack"] == []

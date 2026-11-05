@@ -12,8 +12,8 @@ use std::time::Duration;
 use agent_runtime::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DispatchEnvelope, DuplicateMatch,
-    PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, RunId, StepId,
-    StepInsert, StepLog, StepStatus, VerifiedEnvelope,
+    FilamentId, PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter,
+    StepId, StepInsert, StepLog, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -116,10 +116,15 @@ fn on_disk_sqlite_step_log_end_to_end() {
 
     let mut log = StepLog::open(&db_path).unwrap();
 
-    let run_id = RunId::new();
+    let filament_id = FilamentId::new();
     let cred_id = "cred_service_alpha";
-    log.ensure_run(run_id, cred_id, Some("handle_hash_1"), Some("billing_bot"))
-        .unwrap();
+    log.ensure_filament(
+        filament_id,
+        cred_id,
+        Some("handle_hash_1"),
+        Some("billing_bot"),
+    )
+    .unwrap();
 
     let adapter = MockAdapter::new("stripe");
     let args = canonical_json(r#"{"amount": 2500, "currency": "usd"}"#).unwrap();
@@ -141,7 +146,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
     // 2. Record step as PENDING before dispatch
     log.record_pending_step(
         StepInsert {
-            run_id,
+            filament_id,
             step_id: StepId::FIRST,
             credential_id: cred_id,
             target: &target,
@@ -170,8 +175,12 @@ fn on_disk_sqlite_step_log_end_to_end() {
     ));
 
     // 4. Commit the step with the output
-    log.commit_step(run_id, StepId::FIRST, dispatched.output.as_ref().unwrap())
-        .unwrap();
+    log.commit_step(
+        filament_id,
+        StepId::FIRST,
+        dispatched.output.as_ref().unwrap(),
+    )
+    .unwrap();
 
     // 5. Query duplicate window: should now return Committed match with receipt
     let dup_committed = log
@@ -179,12 +188,12 @@ fn on_disk_sqlite_step_log_end_to_end() {
         .unwrap();
     match dup_committed {
         Some(DuplicateMatch::Committed {
-            run_id: m_run,
+            filament_id: m_run,
             step_id: m_step,
             idempotency_token: m_tok,
             output,
         }) => {
-            assert_eq!(m_run, run_id);
+            assert_eq!(m_run, filament_id);
             assert_eq!(m_step, StepId::FIRST);
             assert_eq!(m_tok, token);
             assert_eq!(output["status"], "succeeded");
@@ -195,7 +204,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
 
     // 6. Record attempts
     log.record_attempt(
-        run_id,
+        filament_id,
         StepId::FIRST,
         AttemptKind::Execute,
         Some(200),
@@ -203,7 +212,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
     )
     .unwrap();
 
-    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(attempts.len(), 1);
     assert_eq!(attempts[0].kind, AttemptKind::Execute);
     assert_eq!(attempts[0].http_status, Some(200));
@@ -257,9 +266,10 @@ fn observe_only_mode_records_and_reports_would_have_blocked() {
     // Setup: in-memory log, one PENDING row flagged would_have_blocked.
     // Success: report has one row for that adapter, operation, and reason.
     let log = StepLog::in_memory().unwrap();
-    let run_id = RunId::new();
+    let filament_id = FilamentId::new();
     let cred_id = "cred_observed";
-    log.ensure_run(run_id, cred_id, None, None).unwrap();
+    log.ensure_filament(filament_id, cred_id, None, None)
+        .unwrap();
 
     let args = canonical_json(r#"{"action": "drop_table"}"#).unwrap();
     let target = ActionTarget {
@@ -272,7 +282,7 @@ fn observe_only_mode_records_and_reports_would_have_blocked() {
     // Step 1: In observe-only mode, would_have_blocked is logged
     log.record_pending_step(
         StepInsert {
-            run_id,
+            filament_id,
             step_id: StepId::FIRST,
             credential_id: cred_id,
             target: &target,
@@ -298,7 +308,7 @@ fn observe_only_mode_records_and_reports_would_have_blocked() {
 /// while dispatch still holds the other connection.
 struct ExecuteSeesPendingAdapter {
     db_path: PathBuf,
-    run_id: RunId,
+    filament_id: FilamentId,
     step_id: StepId,
     status_during_execute: RefCell<Option<StepStatus>>,
 }
@@ -323,7 +333,7 @@ impl ResourceAdapter for ExecuteSeesPendingAdapter {
     fn execute(&self, _envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
         let reader = StepLog::open(&self.db_path).expect("second connection to the WAL file");
         let status = reader
-            .get_step(self.run_id, self.step_id)
+            .get_step(self.filament_id, self.step_id)
             .expect("step lookup")
             .map(|row| row.status);
         *self.status_during_execute.borrow_mut() = status;
@@ -378,13 +388,14 @@ fn dispatch_writes_pending_before_execute_then_committed() {
     let db_path = temp_dir.join("step_log.db");
 
     let mut log = StepLog::open(&db_path).unwrap();
-    let run_id = RunId::new();
+    let filament_id = FilamentId::new();
     let cred_id = "cred_tdd";
-    log.ensure_run(run_id, cred_id, None, None).unwrap();
+    log.ensure_filament(filament_id, cred_id, None, None)
+        .unwrap();
 
     let adapter = ExecuteSeesPendingAdapter {
         db_path: db_path.clone(),
-        run_id,
+        filament_id,
         step_id: StepId::FIRST,
         status_during_execute: RefCell::new(None),
     };
@@ -412,7 +423,7 @@ fn dispatch_writes_pending_before_execute_then_committed() {
         token,
         Some((
             StepInsert {
-                run_id,
+                filament_id,
                 step_id: StepId::FIRST,
                 credential_id: cred_id,
                 target: &target,
@@ -433,7 +444,7 @@ fn dispatch_writes_pending_before_execute_then_committed() {
         "execute must see a PENDING step row; dispatch is supposed to write it before provider I/O"
     );
 
-    let after = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    let after = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(after.status, StepStatus::Committed);
     assert_eq!(after.idempotency_token, token);
     assert_eq!(after.action_hash, hash);
@@ -586,20 +597,21 @@ impl ResourceAdapter for LostResponseAdapter {
     }
 }
 
-fn open_lost_response_log(label: &str) -> (StepLog, RunId) {
+fn open_lost_response_log(label: &str) -> (StepLog, FilamentId) {
     let temp_dir =
         std::env::temp_dir().join(format!("agent_runtime_{label}_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let log = StepLog::open(temp_dir.join("step_log.db")).unwrap();
-    let run_id = RunId::new();
-    log.ensure_run(run_id, "cred_lost", None, None).unwrap();
-    (log, run_id)
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "cred_lost", None, None)
+        .unwrap();
+    (log, filament_id)
 }
 
 fn dispatch_lost_response(
     adapter: &LostResponseAdapter,
     log: &mut StepLog,
-    run_id: RunId,
+    filament_id: FilamentId,
     token: &str,
 ) -> agent_runtime::Dispatched {
     let args = canonical_json(r#"{"amount": 2500, "currency": "usd"}"#).unwrap();
@@ -622,7 +634,7 @@ fn dispatch_lost_response(
         token,
         Some((
             StepInsert {
-                run_id,
+                filament_id,
                 step_id: StepId::FIRST,
                 credential_id: "cred_lost",
                 target: &target,
@@ -648,11 +660,11 @@ fn lost_response_applied_is_committed_without_a_second_execute() {
     // test does not call verification_probe.
     // Success: one execute, attempts EXECUTE then PROBE, step COMMITTED with
     // the probe's provider state, compensation resolved from that state.
-    let (mut log, run_id) = open_lost_response_log("applied");
+    let (mut log, filament_id) = open_lost_response_log("applied");
     let adapter = LostResponseAdapter::new(LostResponseScript::AppliedThenDrop);
     let token = "token_lost_applied";
 
-    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+    let dispatched = dispatch_lost_response(&adapter, &mut log, filament_id, token);
 
     assert_eq!(
         adapter.executes.borrow().as_slice(),
@@ -669,10 +681,10 @@ fn lost_response_applied_is_committed_without_a_second_execute() {
     };
     assert_eq!(handle.payload, json!({ "id": format!("ch_{token}") }));
 
-    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(step.status, StepStatus::Committed);
     assert_eq!(step.idempotency_token, token);
-    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
         vec![AttemptKind::Execute, AttemptKind::Probe]
@@ -688,11 +700,11 @@ fn lost_response_absent_is_retried_once_with_the_same_token() {
     // The probe reports absent. The second execute succeeds.
     // Success: both executes carry the original token, attempts are EXECUTE,
     // PROBE, EXECUTE, and the one step is COMMITTED from the retry response.
-    let (mut log, run_id) = open_lost_response_log("absent");
+    let (mut log, filament_id) = open_lost_response_log("absent");
     let adapter = LostResponseAdapter::new(LostResponseScript::AbsentThenSucceed);
     let token = "token_lost_absent";
 
-    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+    let dispatched = dispatch_lost_response(&adapter, &mut log, filament_id, token);
 
     assert_eq!(
         adapter.executes.borrow().as_slice(),
@@ -709,9 +721,9 @@ fn lost_response_absent_is_retried_once_with_the_same_token() {
         CompensationStatus::Resolved(_)
     ));
 
-    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(step.status, StepStatus::Committed);
-    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
         vec![
@@ -735,12 +747,13 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
     let mut log = StepLog::open(&db_path).unwrap();
-    let run_id = RunId::new();
-    log.ensure_run(run_id, "cred_lost", None, None).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "cred_lost", None, None)
+        .unwrap();
     let adapter = LostResponseAdapter::new(LostResponseScript::AlwaysAbsent);
     let token = "token_double_absent";
 
-    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+    let dispatched = dispatch_lost_response(&adapter, &mut log, filament_id, token);
 
     assert_eq!(
         adapter.executes.borrow().as_slice(),
@@ -758,10 +771,10 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
 
     drop(log);
     let log = StepLog::open(&db_path).unwrap();
-    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(step.status, StepStatus::Failed);
     assert_eq!(step.idempotency_token, token);
-    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
         vec![
@@ -792,11 +805,11 @@ fn lost_response_indeterminate_probe_does_not_retry() {
     // Setup: execute reports a connection reset and the probe stays indeterminate.
     // Success: one execute, one probe, the step stays PENDING (so a later
     // recovery can probe it), and the undo stays pending.
-    let (mut log, run_id) = open_lost_response_log("indeterminate");
+    let (mut log, filament_id) = open_lost_response_log("indeterminate");
     let adapter = LostResponseAdapter::new(LostResponseScript::ProbeIndeterminate);
     let token = "token_lost_unknown";
 
-    let dispatched = dispatch_lost_response(&adapter, &mut log, run_id, token);
+    let dispatched = dispatch_lost_response(&adapter, &mut log, filament_id, token);
 
     assert_eq!(adapter.executes.borrow().len(), 1);
     assert_eq!(*adapter.probes.borrow(), 1);
@@ -809,9 +822,9 @@ fn lost_response_indeterminate_probe_does_not_retry() {
         CompensationStatus::Pending(_)
     ));
 
-    let step = log.get_step(run_id, StepId::FIRST).unwrap().unwrap();
+    let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(step.status, StepStatus::Pending);
-    let attempts = log.get_attempts(run_id, StepId::FIRST).unwrap();
+    let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
         vec![AttemptKind::Execute, AttemptKind::Probe]

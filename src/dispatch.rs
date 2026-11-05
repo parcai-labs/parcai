@@ -7,8 +7,8 @@ use crate::adapter::{
     DispatchEnvelope, PendingCompensation, ProbeOutcome, ProbeResult, ResourceAdapter,
     VerifiedEnvelope,
 };
-use crate::compensation::{resolve_compensation, CompensationLog};
-use crate::hashing::{RunId, StepId};
+use crate::compensation::{resolve_compensation, CompensationLog, IrreversibleCompensation};
+use crate::hashing::{FilamentId, StepId};
 use crate::step_log::{AttemptKind, StepInsert, StepSink};
 
 /// First send, plus one ghost retry after a probe reports the action absent.
@@ -33,7 +33,7 @@ pub enum CompensationStatus {
         pending: PendingCompensation,
         error: AdapterError,
     },
-    /// The call is irreversible. Nothing was recorded to unwind.
+    /// The call is irreversible. The step log names it so an unwind can stop there.
     Irreversible,
 }
 
@@ -93,10 +93,10 @@ where
     let mut verified = verify_dispatch_invariants(stamped)?;
 
     let recorded_step = if let Some((insert, policy_outcome)) = step {
-        let run_id = insert.run_id;
+        let filament_id = insert.filament_id;
         let step_id = insert.step_id;
         log.begin_step(insert, policy_outcome)?;
-        Some((run_id, step_id))
+        Some((filament_id, step_id))
     } else {
         None
     };
@@ -105,9 +105,9 @@ where
         match plan_undo(adapter, log, &verified) {
             Ok(undo) => Some(undo),
             Err(error) => {
-                if let Some((run_id, step_id)) = recorded_step {
+                if let Some((filament_id, step_id)) = recorded_step {
                     let failed: Result<Value, AdapterError> = Err(error.clone());
-                    let _ = log.finish_step(run_id, step_id, &failed);
+                    let _ = log.finish_step(filament_id, step_id, &failed);
                 }
                 return Err(error);
             }
@@ -121,9 +121,9 @@ where
         if let Some(UndoSlot::Pending(pending)) = &undo {
             let _ = log.discard(&pending.action_token);
         }
-        if let Some((run_id, step_id)) = recorded_step {
+        if let Some((filament_id, step_id)) = recorded_step {
             let failed: Result<Value, AdapterError> = Err(error.clone());
-            let _ = log.finish_step(run_id, step_id, &failed);
+            let _ = log.finish_step(filament_id, step_id, &failed);
         }
         return Err(error);
     }
@@ -143,7 +143,7 @@ fn recover_lost_response<A, L>(
     log: &mut L,
     verified: &VerifiedEnvelope,
     undo: Option<UndoSlot>,
-    step: Option<(RunId, StepId)>,
+    step: Option<(FilamentId, StepId)>,
 ) -> Result<(Result<Value, AdapterError>, CompensationStatus), AdapterError>
 where
     A: ResourceAdapter + ?Sized,
@@ -209,7 +209,18 @@ where
     let envelope = verified.envelope();
     let pending = match adapter.register_compensation(envelope) {
         Ok(pending) => pending,
-        Err(AdapterError::Irreversible { .. }) => return Ok(UndoSlot::Irreversible),
+        Err(AdapterError::Irreversible { .. }) => {
+            log.record_irreversible(&IrreversibleCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: envelope.adapter_id.clone(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+            })
+            .map_err(|e| AdapterError::CompensationNotRecorded {
+                detail: format!("{e:?}"),
+            })?;
+            return Ok(UndoSlot::Irreversible);
+        }
         Err(error) => return Err(error),
     };
     if Some(pending.action_token.as_str()) != envelope.idempotency_token() {
@@ -270,45 +281,51 @@ fn leave_pending(undo: Option<UndoSlot>) -> CompensationStatus {
 
 fn finish_recorded_step<L>(
     log: &L,
-    step: Option<(RunId, StepId)>,
+    step: Option<(FilamentId, StepId)>,
     output: &Result<Value, AdapterError>,
 ) -> Result<(), AdapterError>
 where
     L: StepSink + ?Sized,
 {
-    if let Some((run_id, step_id)) = step {
-        log.finish_step(run_id, step_id, output)?;
+    if let Some((filament_id, step_id)) = step {
+        log.finish_step(filament_id, step_id, output)?;
     }
     Ok(())
 }
 
 fn note_execute<L>(
     log: &L,
-    step: Option<(RunId, StepId)>,
+    step: Option<(FilamentId, StepId)>,
     output: &Result<Value, AdapterError>,
 ) -> Result<(), AdapterError>
 where
     L: StepSink + ?Sized,
 {
-    let Some((run_id, step_id)) = step else {
+    let Some((filament_id, step_id)) = step else {
         return Ok(());
     };
     let outcome = match output {
         Ok(value) => value.clone(),
         Err(error) => serde_json::json!({ "error": format!("{error:?}") }),
     };
-    log.append_attempt(run_id, step_id, AttemptKind::Execute, None, Some(&outcome))
+    log.append_attempt(
+        filament_id,
+        step_id,
+        AttemptKind::Execute,
+        None,
+        Some(&outcome),
+    )
 }
 
 fn note_probe<L>(
     log: &L,
-    step: Option<(RunId, StepId)>,
+    step: Option<(FilamentId, StepId)>,
     probe: &ProbeResult,
 ) -> Result<(), AdapterError>
 where
     L: StepSink + ?Sized,
 {
-    let Some((run_id, step_id)) = step else {
+    let Some((filament_id, step_id)) = step else {
         return Ok(());
     };
     let outcome_label = match probe.outcome {
@@ -321,5 +338,11 @@ where
         "provider_state": probe.provider_state,
         "detail": probe.detail,
     });
-    log.append_attempt(run_id, step_id, AttemptKind::Probe, None, Some(&outcome))
+    log.append_attempt(
+        filament_id,
+        step_id,
+        AttemptKind::Probe,
+        None,
+        Some(&outcome),
+    )
 }

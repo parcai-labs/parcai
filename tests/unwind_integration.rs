@@ -1,0 +1,464 @@
+//! Chosen rewind undoes committed steps newest-first.
+
+use std::cell::RefCell;
+
+use agent_runtime::{
+    canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, CompensationHandle,
+    DispatchEnvelope, FilamentId, PendingCompensation, PivotPass, PolicyOutcome, ProbeOutcome,
+    ProbeResult, ResourceAdapter, StepId, StepInsert, StepLog, UnwindRequest, VerifiedEnvelope,
+};
+use serde_json::{json, Value};
+
+struct WorldAdapter {
+    ec2: RefCell<Vec<String>>,
+    dns: RefCell<Vec<String>>,
+    undos: RefCell<Vec<String>>,
+}
+
+impl ResourceAdapter for WorldAdapter {
+    fn adapter_id(&self) -> &str {
+        "demo"
+    }
+
+    fn resource_urn(&self, operation: &str, _args: &Value) -> Result<String, AdapterError> {
+        Ok(format!("demo:{operation}"))
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        _envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let envelope = envelope.envelope();
+        match envelope.operation.as_str() {
+            "provision_aws_ec2" => {
+                let id = format!("i-{}", self.ec2.borrow().len() + 1);
+                self.ec2.borrow_mut().push(id.clone());
+                Ok(json!({"id": id}))
+            }
+            "create_dns_record" => {
+                let id = format!("dns-{}", self.dns.borrow().len() + 1);
+                self.dns.borrow_mut().push(id.clone());
+                Ok(json!({"id": id}))
+            }
+            "terminate_instances" => {
+                let id = envelope.payload["id"].as_str().unwrap_or("").to_string();
+                self.ec2.borrow_mut().retain(|item| item != &id);
+                self.undos.borrow_mut().push("terminate_instances".into());
+                Ok(json!({"terminated": id}))
+            }
+            "delete_dns_record" => {
+                let id = envelope.payload["id"].as_str().unwrap_or("").to_string();
+                self.dns.borrow_mut().retain(|item| item != &id);
+                self.undos.borrow_mut().push("delete_dns_record".into());
+                Ok(json!({"deleted": id}))
+            }
+            "send_email" => Ok(json!({"sent": true})),
+            other => Err(AdapterError::Execution {
+                adapter_id: "demo".into(),
+                detail: other.into(),
+            }),
+        }
+    }
+
+    fn verification_probe(&self, envelope: &agent_runtime::DispatchEnvelope) -> ProbeResult {
+        ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone())
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &agent_runtime::DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        let inverse = match envelope.operation.as_str() {
+            "provision_aws_ec2" => "terminate_instances",
+            "create_dns_record" => "delete_dns_record",
+            _ => {
+                return Err(AdapterError::Irreversible {
+                    adapter_id: "demo".into(),
+                    operation: envelope.operation.clone(),
+                })
+            }
+        };
+        Ok(PendingCompensation {
+            action_token: envelope.idempotency_token().unwrap_or_default().into(),
+            adapter_id: "demo".into(),
+            operation: envelope.operation.clone(),
+            resource_ref: envelope.resource_ref.clone(),
+            inverse_operation: inverse.into(),
+            payload: json!({}),
+        })
+    }
+
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        Ok(CompensationHandle {
+            handle_id: pending.action_token.clone(),
+            adapter_id: pending.adapter_id.clone(),
+            operation: pending.operation.clone(),
+            resource_ref: pending.resource_ref.clone(),
+            inverse_operation: pending.inverse_operation.clone(),
+            payload: json!({"id": outcome["id"]}),
+            idempotency_token: format!("undo-{}", pending.action_token),
+        })
+    }
+}
+
+fn commit(
+    log: &mut StepLog,
+    adapter: &WorldAdapter,
+    filament_id: FilamentId,
+    step: u64,
+    operation: &str,
+) {
+    let step_id = StepId::new(step).unwrap();
+    let token = format!("step-{step}");
+    let args = canonical_json("{}").unwrap();
+    let urn = format!("demo:{operation}");
+    let target = ActionTarget {
+        adapter_id: "demo",
+        operation,
+        args: &args,
+        resource_urn: &urn,
+    };
+    dispatch(
+        adapter,
+        log,
+        DispatchEnvelope::new("demo", operation, urn.clone(), json!({})),
+        token.clone(),
+        Some((
+            StepInsert {
+                filament_id,
+                step_id,
+                credential_id: "demo",
+                target: &target,
+                idempotency_token: &token,
+                action_hash: &format!("hash-{step}"),
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap();
+}
+
+#[test]
+fn unwind_before_the_first_step_undoes_dns_then_the_instance() {
+    // Protects ADR-007 case 2. A rewind to before step 1 undoes every committed
+    // side effect, newest first. Setup: an instance, then a DNS record.
+    // Success: the DNS record is deleted before the instance is terminated,
+    // and both are gone.
+    let dir = std::env::temp_dir().join(format!("rewind-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut log = StepLog::open(dir.join("steps.db")).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    let adapter = WorldAdapter {
+        ec2: RefCell::new(Vec::new()),
+        dns: RefCell::new(Vec::new()),
+        undos: RefCell::new(Vec::new()),
+    };
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+
+    assert_eq!(
+        report
+            .undone
+            .iter()
+            .map(|handle| handle.inverse_operation.as_str())
+            .collect::<Vec<_>>(),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert!(adapter.ec2.borrow().is_empty());
+    assert!(adapter.dns.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn irreversible_call_leaves_a_row_the_rewind_can_see() {
+    // Protects the rewind halt. A Pivot has no inverse, but the step log must
+    // name it or a later rewind cannot stop there. Setup: one send_email.
+    // Success: the provider accepted the send, and compensations has one
+    // IRREVERSIBLE row for that call.
+    let dir = std::env::temp_dir().join(format!("pivot-row-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("steps.db");
+    let mut log = StepLog::open(&db).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    let adapter = WorldAdapter {
+        ec2: RefCell::new(Vec::new()),
+        dns: RefCell::new(Vec::new()),
+        undos: RefCell::new(Vec::new()),
+    };
+    commit(&mut log, &adapter, filament_id, 1, "send_email");
+
+    let status: String = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = 'step-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "IRREVERSIBLE");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn open_log(label: &str) -> (std::path::PathBuf, StepLog, FilamentId, WorldAdapter) {
+    let dir = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = StepLog::open(dir.join("steps.db")).unwrap();
+    let filament_id = FilamentId::new();
+    let adapter = WorldAdapter {
+        ec2: RefCell::new(Vec::new()),
+        dns: RefCell::new(Vec::new()),
+        undos: RefCell::new(Vec::new()),
+    };
+    (dir, log, filament_id, adapter)
+}
+
+fn inverses(report: &agent_runtime::UnwindReport) -> Vec<&str> {
+    report
+        .undone
+        .iter()
+        .map(|handle| handle.inverse_operation.as_str())
+        .collect()
+}
+
+#[test]
+fn unwind_stops_at_the_first_pivot_and_leaves_older_steps() {
+    // Protects ADR-007: a chosen rewind halts at a Pivot. Setup: an instance,
+    // then an email with no inverse, then a DNS record. Success: only the DNS
+    // record is undone. The email and the instance stay, and the report names
+    // the email's step.
+    let (dir, mut log, filament_id, adapter) = open_log("halt");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+
+    assert_eq!(inverses(&report), vec!["delete_dns_record"]);
+    assert_eq!(report.halted_at, Some(2));
+    assert_eq!(adapter.ec2.borrow().len(), 1);
+    assert!(adapter.dns.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn force_all_passes_every_pivot_without_inventing_an_undo() {
+    // Protects --force-all. Same three steps as the halt test. Success: the
+    // DNS record and the instance are undone, the email is not, and its row
+    // records the bypass.
+    let (dir, mut log, filament_id, adapter) = open_log("force");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+
+    let report = unwind_filament(
+        &adapter,
+        &mut log,
+        filament_id,
+        UnwindRequest {
+            keep_through: None,
+            pivots: PivotPass::ForceAll,
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        inverses(&report),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert_eq!(report.halted_at, None);
+    let bypassed: Option<i64> = rusqlite::Connection::open(dir.join("steps.db"))
+        .unwrap()
+        .query_row(
+            "SELECT bypassed_at FROM compensations WHERE action_token = 'step-2'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(bypassed.is_some());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn bypass_pivots_passes_only_the_named_steps() {
+    // Protects --bypass-pivots. Setup: instance, email, DNS, a second email,
+    // a second DNS record. The operator passes only step 4. Success: both DNS
+    // records are undone, step 4 is marked bypassed, and the walk stops at
+    // step 2 so the instance stays.
+    let (dir, mut log, filament_id, adapter) = open_log("named");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 4, "send_email");
+    commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
+
+    let report = unwind_filament(
+        &adapter,
+        &mut log,
+        filament_id,
+        UnwindRequest {
+            keep_through: None,
+            pivots: PivotPass::Only([4].into()),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        inverses(&report),
+        vec!["delete_dns_record", "delete_dns_record"]
+    );
+    assert_eq!(report.halted_at, Some(2));
+    assert_eq!(adapter.ec2.borrow().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn force_all_undoes_every_compensatable_step() {
+    // Protects parcai unwind --force-all. Same three steps as the halt test.
+    // Success: the DNS record and the instance are gone, and no undo was
+    // invented for the email.
+    let (dir, mut log, filament_id, adapter) = open_log("teardown");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::force_all()).unwrap();
+
+    assert_eq!(
+        inverses(&report),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert!(adapter.ec2.borrow().is_empty());
+    assert_eq!(
+        adapter
+            .undos
+            .borrow()
+            .iter()
+            .filter(|name| name.as_str() == "send_email")
+            .count(),
+        0
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_keeps_the_named_step_and_names_the_undo_range() {
+    // The operator confirms the exact steps before any inverse is sent.
+    // Setup: instance, DNS, instance, DNS. The command names step 2.
+    // Success: steps 3 and 4 are the undo range, step 2 stays, and the line
+    // asks for y.
+    let (dir, mut log, filament_id, adapter) = open_log("preview-keep");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 3, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 4, "create_dns_record");
+
+    let plan = agent_runtime::plan_unwind(&log, filament_id, Some(2), PivotPass::Halt).unwrap();
+
+    assert!(plan.confirm);
+    assert_eq!(
+        plan.message,
+        format!(
+            "Undo steps 3-4 in {filament_id}: 3 provision_aws_ec2 through 4 create_dns_record. Step 2 create_dns_record stays. Enter 'y' to continue or 'n' to abort:"
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_stops_at_the_newest_pivot_when_no_step_is_named() {
+    // A bare filament unwinds from the top and stops at the first Pivot it
+    // hits. Setup: instance, email, DNS, a second email, a second DNS record.
+    // Success: only step 5 is in the undo line, and the stop is step 4.
+    let (dir, mut log, filament_id, adapter) = open_log("preview-open");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 4, "send_email");
+    commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
+
+    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+
+    assert!(plan.confirm);
+    assert_eq!(
+        plan.message,
+        format!(
+            "Undo step 5 in {filament_id}: 5 create_dns_record. Stop at step 4 send_email (no inverse). Steps 1-4 stay. Enter 'y' to continue or 'n' to abort:"
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_for_force_all_names_the_pivots_it_will_leave() {
+    // --force-all continues past Pivots and does not invent an undo for them.
+    // Setup: instance, email, DNS. The named step is 1.
+    // Success: step 3 is the undo, the email is named as a pivot that stays,
+    // and step 1 stays.
+    let (dir, mut log, filament_id, adapter) = open_log("preview-force");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+
+    let plan = agent_runtime::plan_unwind(&log, filament_id, Some(1), PivotPass::ForceAll).unwrap();
+
+    assert!(plan.confirm);
+    assert_eq!(
+        plan.message,
+        format!(
+            "Undo step 3 in {filament_id}, leaving pivots in place (2 send_email). Step 1 provision_aws_ec2 stays. Enter 'y' to continue or 'n' to abort:"
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_says_nothing_when_the_newest_step_is_a_pivot() {
+    // A Pivot at the top means the walk stops before any inverse. Setup: one
+    // email. Success: the line names that step and does not ask for y.
+    let (dir, mut log, filament_id, adapter) = open_log("preview-head");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "send_email");
+
+    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+
+    assert!(!plan.confirm);
+    assert_eq!(
+        plan.message,
+        "Nothing to undo. Step 1 send_email has no inverse and stops the walk."
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

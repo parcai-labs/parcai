@@ -24,7 +24,15 @@ pub enum CompensationError {
     NotPending { action_token: String },
 }
 
-/// One entry on the compensation stack.
+/// A committed call with no inverse. Recorded so an unwind can stop on it.
+/// It is not an undo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IrreversibleCompensation {
+    pub action_token: String,
+    pub adapter_id: String,
+    pub operation: String,
+    pub resource_ref: String,
+}
 #[derive(Debug, Clone, PartialEq)]
 pub enum CompensationEntry {
     /// Recorded before dispatch; provider identifiers not yet known. Must be
@@ -34,6 +42,8 @@ pub enum CompensationEntry {
     Resolved(CompensationHandle),
     /// A probe confirmed the action never applied, so there is nothing to undo.
     Discarded(PendingCompensation),
+    /// The call ran and has no inverse. Unwind stops here unless told to pass it.
+    Irreversible(IrreversibleCompensation),
 }
 
 impl CompensationEntry {
@@ -41,6 +51,7 @@ impl CompensationEntry {
         match self {
             Self::Pending(p) | Self::Discarded(p) => &p.action_token,
             Self::Resolved(h) => &h.handle_id,
+            Self::Irreversible(mark) => &mark.action_token,
         }
     }
 }
@@ -58,6 +69,12 @@ pub trait CompensationLog {
 
     /// Mark the pending entry as not needed because the action never applied.
     fn discard(&mut self, action_token: &str) -> Result<(), CompensationError>;
+
+    /// Record that the call has no inverse, before any provider I/O.
+    fn record_irreversible(
+        &mut self,
+        mark: &IrreversibleCompensation,
+    ) -> Result<(), CompensationError>;
 }
 
 /// In-memory compensation stack, oldest entry first.
@@ -139,6 +156,23 @@ impl CompensationLog for CompensationStack {
             self.entries[index] = CompensationEntry::Discarded(pending.clone());
         }
         Ok(())
+    }
+
+    fn record_irreversible(
+        &mut self,
+        mark: &IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        match self.get(&mark.action_token) {
+            None => {
+                self.entries
+                    .push(CompensationEntry::Irreversible(mark.clone()));
+                Ok(())
+            }
+            Some(CompensationEntry::Irreversible(existing)) if existing == mark => Ok(()),
+            Some(_) => Err(CompensationError::Conflict {
+                action_token: mark.action_token.clone(),
+            }),
+        }
     }
 }
 

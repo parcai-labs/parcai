@@ -1,16 +1,15 @@
 //! Demo process for the LangGraph time-travel scenario.
 //!
 //! One JSON object per line on stdin, one JSON object per line on stdout.
-//! The tools are the three in the demo. `rewind` will undo committed steps
-//! once the runtime unwind exists; until then it leaves the world unchanged.
+//! The tools are the three in the demo. Unwind is `parcai`, not a command here.
 
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 
 use agent_runtime::{
-    canonical_json, dispatch, ActionTarget, AdapterError, DispatchEnvelope, PendingCompensation,
-    PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, RunId, StepId, StepInsert, StepLog,
-    VerifiedEnvelope,
+    canonical_json, dispatch, ActionTarget, AdapterError, DispatchEnvelope, FilamentId,
+    PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId,
+    StepInsert, StepLog, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -69,16 +68,20 @@ impl ResourceAdapter for DemoAdapter {
         let mut world = self.world.borrow_mut();
         match envelope.operation.as_str() {
             "provision_aws_ec2" => {
-                let id = format!("i-{}", world.next_id);
+                let n = world.next_id;
                 world.next_id += 1;
+                let id = format!("i-{n}");
                 let instance_type = envelope.payload["instance_type"]
                     .as_str()
                     .unwrap_or("unknown")
                     .to_string();
-                world
-                    .ec2
-                    .push(json!({"id": id, "instance_type": instance_type}));
-                Ok(json!({"id": id, "instance_type": instance_type}))
+                let private_ip = format!("10.0.0.{n}");
+                world.ec2.push(json!({
+                    "id": id,
+                    "instance_type": instance_type,
+                    "private_ip": private_ip,
+                }));
+                Ok(json!({"id": id, "instance_type": instance_type, "private_ip": private_ip}))
             }
             "create_dns_record" => {
                 let id = format!("dns-{}", world.next_id);
@@ -87,10 +90,16 @@ impl ResourceAdapter for DemoAdapter {
                     .as_str()
                     .unwrap_or("")
                     .to_string();
-                world
-                    .dns
-                    .push(json!({"id": id, "instance_id": instance_id}));
-                Ok(json!({"id": id, "instance_id": instance_id}))
+                let private_ip = envelope.payload["private_ip"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string();
+                world.dns.push(json!({
+                    "id": id,
+                    "instance_id": instance_id,
+                    "value": private_ip,
+                }));
+                Ok(json!({"id": id, "instance_id": instance_id, "value": private_ip}))
             }
             "send_slack_notification" => {
                 let text = envelope.payload["text"].as_str().unwrap_or("").to_string();
@@ -168,7 +177,7 @@ impl ResourceAdapter for DemoAdapter {
 
 struct Session {
     log: StepLog,
-    run_id: RunId,
+    filament_id: FilamentId,
     next_step: u64,
     adapter: DemoAdapter,
 }
@@ -178,12 +187,12 @@ impl Session {
         let dir = std::env::temp_dir().join(format!("time-travel-{}", uuid_nonce()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let log = StepLog::open(dir.join("steps.db")).expect("step log");
-        let run_id = RunId::new();
-        log.ensure_run(run_id, "demo", None, Some("langgraph"))
-            .expect("run");
+        let filament_id = FilamentId::new();
+        log.ensure_filament(filament_id, "demo", None, Some("langgraph"))
+            .expect("filament");
         Self {
             log,
-            run_id,
+            filament_id,
             next_step: 1,
             adapter: DemoAdapter::new(),
         }
@@ -208,7 +217,7 @@ impl Session {
             token.clone(),
             Some((
                 StepInsert {
-                    run_id: self.run_id,
+                    filament_id: self.filament_id,
                     step_id,
                     credential_id: "demo",
                     target: &target,
@@ -224,11 +233,15 @@ impl Session {
             Ok(dispatched) => match dispatched.output {
                 Ok(output) => {
                     self.next_step += 1;
-                    json!({
+                    let mut body = json!({
                         "ok": true,
                         "step_id": step_id.get(),
                         "id": output["id"],
-                    })
+                    });
+                    if let Some(private_ip) = output.get("private_ip") {
+                        body["private_ip"] = private_ip.clone();
+                    }
+                    body
                 }
                 Err(error) => json!({"ok": false, "error": format!("{error:?}")}),
             },
@@ -238,7 +251,7 @@ impl Session {
 }
 
 fn uuid_nonce() -> String {
-    RunId::new().to_string()
+    FilamentId::new().to_string()
 }
 
 fn reply(message: Value) {
@@ -277,29 +290,23 @@ fn main() {
             }
             Some("create_dns_record") => {
                 let instance_id = request["instance_id"].as_str().unwrap_or("").to_string();
-                reply(session.call_tool("create_dns_record", json!({"instance_id": instance_id})));
+                reply(session.call_tool(
+                    "create_dns_record",
+                    json!({
+                        "instance_id": instance_id,
+                        "private_ip": request["private_ip"],
+                    }),
+                ));
             }
             Some("send_slack_notification") => {
                 let text = request["text"].as_str().unwrap_or("").to_string();
                 reply(session.call_tool("send_slack_notification", json!({"text": text})));
             }
-            Some("rewind") => {
-                let keep = request["keep_through_step"].as_u64().unwrap_or(0);
-                match agent_runtime::rewind_run(
-                    &session.adapter,
-                    &mut session.log,
-                    session.run_id,
-                    agent_runtime::StepId::new(keep),
-                ) {
-                    Ok(handles) => {
-                        let undone: Vec<&str> = handles
-                            .iter()
-                            .map(|handle| handle.inverse_operation.as_str())
-                            .collect();
-                        reply(json!({"ok": true, "undone": undone}));
-                    }
-                    Err(error) => reply(json!({"ok": false, "error": format!("{error:?}")})),
-                }
+            Some("unwind") => {
+                reply(json!({
+                    "ok": false,
+                    "error": "unwind is parcai unwind <filament_id> <step>"
+                }));
             }
             Some("resources") => reply(session.adapter.resources()),
             Some("shutdown") => break,

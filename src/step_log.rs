@@ -1,7 +1,7 @@
 //! Append-only SQLite Step Log & WAL Audit Store (ADR-005).
 //!
 //! Grounded in ADR-005, ADR-006, Debt-005, Debt-010, and Debt-020:
-//! - Tables: `runs`, `steps`, `step_attempts`, `compensations`.
+//! - Tables: `filaments`, `steps`, `step_attempts`, `compensations`.
 //! - Triggers enforce immutability: forbid `DELETE`, forbid attempt updates,
 //!   and restrict status updates to a single `PENDING -> COMMITTED | FAILED` transition.
 //! - Partial unique index on `idempotency_token` (excluding `BLOCKED` rows).
@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::adapter::{CompensationHandle, PendingCompensation};
 use crate::compensation::{CompensationError, CompensationLog};
-use crate::hashing::{ActionTarget, RunId, StepId};
+use crate::hashing::{ActionTarget, FilamentId, StepId};
 
 /// Status of an action in the step log.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -116,7 +116,7 @@ impl std::str::FromStr for AttemptKind {
 /// Fields written when a step is inserted. Packed so the record methods stay
 /// under clippy's argument limit.
 pub struct StepInsert<'a> {
-    pub run_id: RunId,
+    pub filament_id: FilamentId,
     pub step_id: StepId,
     pub credential_id: &'a str,
     pub target: &'a ActionTarget<'a>,
@@ -140,11 +140,11 @@ pub trait StepSink {
 
     fn finish_step(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         output: &Result<Value, crate::adapter::AdapterError>,
     ) -> Result<(), crate::adapter::AdapterError> {
-        let _ = (run_id, step_id, output);
+        let _ = (filament_id, step_id, output);
         Ok(())
     }
 
@@ -153,13 +153,13 @@ pub trait StepSink {
     /// The in-memory compensation stack no-ops. [`StepLog`] writes `step_attempts`.
     fn append_attempt(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         kind: AttemptKind,
         http_status: Option<u16>,
         outcome: Option<&Value>,
     ) -> Result<(), crate::adapter::AdapterError> {
-        let _ = (run_id, step_id, kind, http_status, outcome);
+        let _ = (filament_id, step_id, kind, http_status, outcome);
         Ok(())
     }
 }
@@ -184,29 +184,29 @@ impl StepSink for StepLog {
 
     fn finish_step(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         output: &Result<Value, crate::adapter::AdapterError>,
     ) -> Result<(), crate::adapter::AdapterError> {
         match output {
             Ok(value) => self
-                .commit_step(run_id, step_id, value)
+                .commit_step(filament_id, step_id, value)
                 .map_err(step_log_adapter_error),
             Err(error) => self
-                .fail_step(run_id, step_id, &format!("{error:?}"))
+                .fail_step(filament_id, step_id, &format!("{error:?}"))
                 .map_err(step_log_adapter_error),
         }
     }
 
     fn append_attempt(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         kind: AttemptKind,
         http_status: Option<u16>,
         outcome: Option<&Value>,
     ) -> Result<(), crate::adapter::AdapterError> {
-        self.record_attempt(run_id, step_id, kind, http_status, outcome)
+        self.record_attempt(filament_id, step_id, kind, http_status, outcome)
             .map(|_| ())
             .map_err(step_log_adapter_error)
     }
@@ -217,14 +217,14 @@ impl StepSink for StepLog {
 pub enum DuplicateMatch {
     /// A prior identical action already committed; returns earlier receipt.
     Committed {
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         idempotency_token: String,
         output: Value,
     },
     /// An identical action is currently being dispatched by the same caller.
     InFlight {
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         idempotency_token: String,
     },
@@ -233,7 +233,7 @@ pub enum DuplicateMatch {
 /// Full durable record of a step in the SQLite audit log.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepRecord {
-    pub run_id: RunId,
+    pub filament_id: FilamentId,
     pub step_id: StepId,
     pub credential_id: String,
     pub adapter_id: String,
@@ -256,7 +256,7 @@ pub struct StepRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepAttemptRecord {
     pub attempt_id: i64,
-    pub run_id: RunId,
+    pub filament_id: FilamentId,
     pub step_id: StepId,
     pub kind: AttemptKind,
     pub http_status: Option<u16>,
@@ -264,7 +264,26 @@ pub struct StepAttemptRecord {
     pub created_at: i64,
 }
 
-/// Aggregate report of blocked / would-have-blocked occurrences (Debt-020).
+/// One row of `parcai fila`. Lease fields are not included.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilamentSummary {
+    pub filament_id: String,
+    pub created_at: i64,
+    pub last_active_at: i64,
+    pub resolved: i64,
+    pub compensated: i64,
+    pub irreversible: i64,
+}
+
+/// One compensation row an unwind may undo or stop on.
+pub struct UnwindRow {
+    pub step_id: u64,
+    pub action_token: String,
+    pub status: String,
+    pub operation: String,
+    pub handle: Option<CompensationHandle>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WouldHaveBlockedSummary {
     pub adapter_id: String,
@@ -278,7 +297,7 @@ pub enum StepLogError {
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     StepNotFound {
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
     },
     ConcurrentInFlight {
@@ -293,8 +312,15 @@ impl fmt::Display for StepLogError {
         match self {
             Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
             Self::Json(e) => write!(f, "json serialization error: {e}"),
-            Self::StepNotFound { run_id, step_id } => {
-                write!(f, "step not found: run {run_id}, step {}", step_id.get())
+            Self::StepNotFound {
+                filament_id,
+                step_id,
+            } => {
+                write!(
+                    f,
+                    "step not found: filament {filament_id}, step {}",
+                    step_id.get()
+                )
             }
             Self::ConcurrentInFlight {
                 credential_id,
@@ -330,6 +356,43 @@ pub struct StepLog {
 }
 
 impl StepLog {
+    /// Open an existing step log without creating tables.
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StepLogError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(Self { conn })
+    }
+
+    /// Every filament, oldest first, with compensation counts.
+    pub fn list_filaments(&self) -> Result<Vec<FilamentSummary>, StepLogError> {
+        let mut stmt = self.conn.prepare(
+            r#"
+            SELECT r.filament_id, r.created_at, r.last_active_at,
+                   COALESCE(SUM(c.status = 'RESOLVED'), 0),
+                   COALESCE(SUM(c.status = 'COMPENSATED'), 0),
+                   COALESCE(SUM(c.status = 'IRREVERSIBLE'), 0)
+            FROM filaments r
+            LEFT JOIN compensations c ON c.filament_id = r.filament_id
+            GROUP BY r.filament_id, r.created_at, r.last_active_at
+            ORDER BY r.created_at
+            "#,
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok(FilamentSummary {
+                filament_id: row.get(0)?,
+                created_at: row.get(1)?,
+                last_active_at: row.get(2)?,
+                resolved: row.get(3)?,
+                compensated: row.get(4)?,
+                irreversible: row.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     /// Open or create a persistent SQLite step log file in WAL mode.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StepLogError> {
         let conn = Connection::open(path)?;
@@ -350,24 +413,66 @@ impl StepLog {
         conn.pragma_update(None, "busy_timeout", 5000)?;
 
         let log = Self { conn };
+        log.rename_legacy_names()?;
         log.create_schema()?;
+        // Existing files predate the bypass marker. A fresh database already
+        // has the column from create_schema; ignore the duplicate-column error.
+        let _ = log.conn.execute(
+            "ALTER TABLE compensations ADD COLUMN bypassed_at INTEGER",
+            [],
+        );
         Ok(log)
+    }
+
+    /// Older files called a filament a run. Rename the table and the handle
+    /// column before creating the current schema.
+    fn rename_legacy_names(&self) -> Result<(), StepLogError> {
+        let has = |name: &str| -> Result<bool, StepLogError> {
+            let count: i64 = self.conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [name],
+                |row| row.get(0),
+            )?;
+            Ok(count > 0)
+        };
+        if has("runs")? && !has("filaments")? {
+            self.conn
+                .execute_batch("ALTER TABLE runs RENAME TO filaments;")?;
+        }
+        let _ = self
+            .conn
+            .execute_batch("DROP TRIGGER IF EXISTS forbid_run_delete;");
+        if !has("filaments")? {
+            return Ok(());
+        }
+        let mut stmt = self.conn.prepare("PRAGMA table_info(filaments)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get(1))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if columns.iter().any(|name| name == "run_handle_hash")
+            && columns.iter().all(|name| name != "filament_handle_hash")
+        {
+            self.conn.execute_batch(
+                "ALTER TABLE filaments RENAME COLUMN run_handle_hash TO filament_handle_hash;",
+            )?;
+        }
+        Ok(())
     }
 
     fn create_schema(&self) -> Result<(), StepLogError> {
         self.conn.execute_batch(
             r#"
-            CREATE TABLE IF NOT EXISTS runs (
-                run_id TEXT PRIMARY KEY,
+            CREATE TABLE IF NOT EXISTS filaments (
+                filament_id TEXT PRIMARY KEY,
                 credential_id TEXT NOT NULL,
-                run_handle_hash TEXT UNIQUE,
+                filament_handle_hash TEXT UNIQUE,
                 agent_id_label TEXT,
                 created_at INTEGER NOT NULL,
                 last_active_at INTEGER NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS steps (
-                run_id TEXT NOT NULL,
+                filament_id TEXT NOT NULL,
                 step_id INTEGER NOT NULL,
                 credential_id TEXT NOT NULL,
                 adapter_id TEXT NOT NULL,
@@ -384,24 +489,24 @@ impl StepLog {
                 created_at INTEGER NOT NULL,
                 resolved_at INTEGER,
                 output_json TEXT,
-                PRIMARY KEY (run_id, step_id),
-                FOREIGN KEY (run_id) REFERENCES runs(run_id)
+                PRIMARY KEY (filament_id, step_id),
+                FOREIGN KEY (filament_id) REFERENCES filaments(filament_id)
             );
 
             CREATE TABLE IF NOT EXISTS step_attempts (
                 attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                run_id TEXT NOT NULL,
+                filament_id TEXT NOT NULL,
                 step_id INTEGER NOT NULL,
                 kind TEXT NOT NULL,
                 http_status INTEGER,
                 outcome_json TEXT,
                 created_at INTEGER NOT NULL,
-                FOREIGN KEY (run_id, step_id) REFERENCES steps(run_id, step_id)
+                FOREIGN KEY (filament_id, step_id) REFERENCES steps(filament_id, step_id)
             );
 
             CREATE TABLE IF NOT EXISTS compensations (
                 action_token TEXT PRIMARY KEY,
-                run_id TEXT,
+                filament_id TEXT,
                 step_id INTEGER,
                 adapter_id TEXT NOT NULL,
                 operation TEXT NOT NULL,
@@ -412,7 +517,8 @@ impl StepLog {
                 handle_id TEXT,
                 undo_idempotency_token TEXT,
                 created_at INTEGER NOT NULL,
-                resolved_at INTEGER
+                resolved_at INTEGER,
+                bypassed_at INTEGER
             );
 
             -- Indexes for token uniqueness, duplicate matching, and in-flight concurrency.
@@ -440,7 +546,7 @@ impl StepLog {
             END;
 
             CREATE TRIGGER IF NOT EXISTS forbid_step_illegal_update
-            BEFORE UPDATE OF run_id, step_id, credential_id, adapter_id, operation, resource_urn, args_json, idempotency_token, action_hash ON steps
+            BEFORE UPDATE OF filament_id, step_id, credential_id, adapter_id, operation, resource_urn, args_json, idempotency_token, action_hash ON steps
             BEGIN
                 SELECT RAISE(ABORT, 'step log entries are immutable');
             END;
@@ -459,15 +565,15 @@ impl StepLog {
             END;
 
             CREATE TRIGGER IF NOT EXISTS forbid_attempt_update
-            BEFORE UPDATE OF attempt_id, run_id, step_id, kind, created_at ON step_attempts
+            BEFORE UPDATE OF attempt_id, filament_id, step_id, kind, created_at ON step_attempts
             BEGIN
                 SELECT RAISE(ABORT, 'step_attempts entries are immutable');
             END;
 
-            CREATE TRIGGER IF NOT EXISTS forbid_run_delete
-            BEFORE DELETE ON runs
+            CREATE TRIGGER IF NOT EXISTS forbid_filament_delete
+            BEFORE DELETE ON filaments
             BEGIN
-                SELECT RAISE(ABORT, 'runs is append-only: DELETE not permitted');
+                SELECT RAISE(ABORT, 'filaments is append-only: DELETE not permitted');
             END;
 
             CREATE TRIGGER IF NOT EXISTS forbid_compensation_delete
@@ -480,25 +586,25 @@ impl StepLog {
         Ok(())
     }
 
-    /// Record or touch a run in the `runs` table (Debt-012).
-    pub fn ensure_run(
+    /// Record or touch a filament (Debt-012).
+    pub fn ensure_filament(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         credential_id: &str,
-        run_handle_hash: Option<&str>,
+        filament_handle_hash: Option<&str>,
         agent_id_label: Option<&str>,
     ) -> Result<(), StepLogError> {
         let now = now_secs();
         self.conn.execute(
             r#"
-            INSERT INTO runs (run_id, credential_id, run_handle_hash, agent_id_label, created_at, last_active_at)
+            INSERT INTO filaments (filament_id, credential_id, filament_handle_hash, agent_id_label, created_at, last_active_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
-            ON CONFLICT(run_id) DO UPDATE SET last_active_at = excluded.last_active_at;
+            ON CONFLICT(filament_id) DO UPDATE SET last_active_at = excluded.last_active_at;
             "#,
             params![
-                run_id.to_string(),
+                filament_id.to_string(),
                 credential_id,
-                run_handle_hash,
+                filament_handle_hash,
                 agent_id_label,
                 now,
             ],
@@ -517,7 +623,7 @@ impl StepLog {
 
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT run_id, step_id, idempotency_token, status, output_json
+            SELECT filament_id, step_id, idempotency_token, status, output_json
             FROM steps
             WHERE credential_id = ?1
               AND action_hash = ?2
@@ -531,19 +637,19 @@ impl StepLog {
 
         let found = stmt
             .query_row(params![credential_id, action_hash, cutoff], |row| {
-                let run_id_str: String = row.get(0)?;
+                let filament_id_str: String = row.get(0)?;
                 let step_id_val: u64 = row.get(1)?;
                 let token: String = row.get(2)?;
                 let status: String = row.get(3)?;
                 let output_json: Option<String> = row.get(4)?;
-                Ok((run_id_str, step_id_val, token, status, output_json))
+                Ok((filament_id_str, step_id_val, token, status, output_json))
             })
             .optional()?;
 
         match found {
             None => Ok(None),
-            Some((run_id_str, step_id_val, token, status, output_json)) => {
-                let run_id = parse_run_id(&run_id_str)?;
+            Some((filament_id_str, step_id_val, token, status, output_json)) => {
+                let filament_id = parse_filament_id(&filament_id_str)?;
                 let step_id = StepId::new(step_id_val)
                     .ok_or_else(|| StepLogError::InvalidData("step_id is 0".into()))?;
 
@@ -552,14 +658,14 @@ impl StepLog {
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or(Value::Null);
                     Ok(Some(DuplicateMatch::Committed {
-                        run_id,
+                        filament_id,
                         step_id,
                         idempotency_token: token,
                         output,
                     }))
                 } else if status == "PENDING" {
                     Ok(Some(DuplicateMatch::InFlight {
-                        run_id,
+                        filament_id,
                         step_id,
                         idempotency_token: token,
                     }))
@@ -581,7 +687,7 @@ impl StepLog {
     ) -> Result<(), StepLogError> {
         let now = now_secs();
         let StepInsert {
-            run_id,
+            filament_id,
             step_id,
             credential_id,
             target,
@@ -593,14 +699,14 @@ impl StepLog {
         let res = self.conn.execute(
             r#"
             INSERT INTO steps (
-                run_id, step_id, credential_id, adapter_id, operation,
+                filament_id, step_id, credential_id, adapter_id, operation,
                 resource_urn, args_json, idempotency_token, action_hash,
                 hash_version, status, policy_outcome, policy_reason,
                 duplicate_of, created_at, resolved_at, output_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ar.action.v1', 'PENDING', ?10, ?11, ?12, ?13, NULL, NULL);
             "#,
             params![
-                run_id.to_string(),
+                filament_id.to_string(),
                 step_id.get(),
                 credential_id,
                 target.adapter_id,
@@ -640,7 +746,7 @@ impl StepLog {
     pub fn record_blocked_step(&self, step: StepInsert<'_>) -> Result<(), StepLogError> {
         let now = now_secs();
         let StepInsert {
-            run_id,
+            filament_id,
             step_id,
             credential_id,
             target,
@@ -652,14 +758,14 @@ impl StepLog {
         self.conn.execute(
             r#"
             INSERT INTO steps (
-                run_id, step_id, credential_id, adapter_id, operation,
+                filament_id, step_id, credential_id, adapter_id, operation,
                 resource_urn, args_json, idempotency_token, action_hash,
                 hash_version, status, policy_outcome, policy_reason,
                 duplicate_of, created_at, resolved_at, output_json
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'ar.action.v1', 'BLOCKED', 'blocked', ?10, ?11, ?12, ?12, NULL);
             "#,
             params![
-                run_id.to_string(),
+                filament_id.to_string(),
                 step_id.get(),
                 credential_id,
                 target.adapter_id,
@@ -679,7 +785,7 @@ impl StepLog {
     /// Transition a `PENDING` step to `COMMITTED` with its provider response.
     pub fn commit_step(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         output: &Value,
     ) -> Result<(), StepLogError> {
@@ -689,13 +795,16 @@ impl StepLog {
             r#"
             UPDATE steps
             SET status = 'COMMITTED', output_json = ?1, resolved_at = ?2
-            WHERE run_id = ?3 AND step_id = ?4 AND status = 'PENDING';
+            WHERE filament_id = ?3 AND step_id = ?4 AND status = 'PENDING';
             "#,
-            params![json_str, now, run_id.to_string(), step_id.get()],
+            params![json_str, now, filament_id.to_string(), step_id.get()],
         )?;
 
         if count == 0 {
-            return Err(StepLogError::StepNotFound { run_id, step_id });
+            return Err(StepLogError::StepNotFound {
+                filament_id,
+                step_id,
+            });
         }
         Ok(())
     }
@@ -703,7 +812,7 @@ impl StepLog {
     /// Transition a `PENDING` step to `FAILED`.
     pub fn fail_step(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         error_detail: &str,
     ) -> Result<(), StepLogError> {
@@ -714,13 +823,16 @@ impl StepLog {
             r#"
             UPDATE steps
             SET status = 'FAILED', output_json = ?1, resolved_at = ?2
-            WHERE run_id = ?3 AND step_id = ?4 AND status = 'PENDING';
+            WHERE filament_id = ?3 AND step_id = ?4 AND status = 'PENDING';
             "#,
-            params![json_str, now, run_id.to_string(), step_id.get()],
+            params![json_str, now, filament_id.to_string(), step_id.get()],
         )?;
 
         if count == 0 {
-            return Err(StepLogError::StepNotFound { run_id, step_id });
+            return Err(StepLogError::StepNotFound {
+                filament_id,
+                step_id,
+            });
         }
         Ok(())
     }
@@ -728,7 +840,7 @@ impl StepLog {
     /// Append an execution or verification probe attempt to `step_attempts`.
     pub fn record_attempt(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
         kind: AttemptKind,
         http_status: Option<u16>,
@@ -738,11 +850,11 @@ impl StepLog {
         let outcome_json = outcome.map(serde_json::to_string).transpose()?;
         self.conn.execute(
             r#"
-            INSERT INTO step_attempts (run_id, step_id, kind, http_status, outcome_json, created_at)
+            INSERT INTO step_attempts (filament_id, step_id, kind, http_status, outcome_json, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6);
             "#,
             params![
-                run_id.to_string(),
+                filament_id.to_string(),
                 step_id.get(),
                 kind.as_str(),
                 http_status.map(|s| s as i64),
@@ -753,25 +865,25 @@ impl StepLog {
         Ok(self.conn.last_insert_rowid())
     }
 
-    /// Retrieve one step record by (run_id, step_id).
+    /// Retrieve one step record by (filament_id, step_id).
     pub fn get_step(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
     ) -> Result<Option<StepRecord>, StepLogError> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT run_id, step_id, credential_id, adapter_id, operation,
+            SELECT filament_id, step_id, credential_id, adapter_id, operation,
                    resource_urn, args_json, idempotency_token, action_hash,
                    hash_version, status, policy_outcome, policy_reason,
                    duplicate_of, created_at, resolved_at, output_json
             FROM steps
-            WHERE run_id = ?1 AND step_id = ?2;
+            WHERE filament_id = ?1 AND step_id = ?2;
             "#,
         )?;
 
         let record = stmt
-            .query_row(params![run_id.to_string(), step_id.get()], |row| {
+            .query_row(params![filament_id.to_string(), step_id.get()], |row| {
                 row_to_step_record(row)
             })
             .optional()?;
@@ -782,28 +894,28 @@ impl StepLog {
     /// Retrieve all execution and probe attempts for a given step.
     pub fn get_attempts(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         step_id: StepId,
     ) -> Result<Vec<StepAttemptRecord>, StepLogError> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT attempt_id, run_id, step_id, kind, http_status, outcome_json, created_at
+            SELECT attempt_id, filament_id, step_id, kind, http_status, outcome_json, created_at
             FROM step_attempts
-            WHERE run_id = ?1 AND step_id = ?2
+            WHERE filament_id = ?1 AND step_id = ?2
             ORDER BY attempt_id ASC;
             "#,
         )?;
 
-        let rows = stmt.query_map(params![run_id.to_string(), step_id.get()], |row| {
+        let rows = stmt.query_map(params![filament_id.to_string(), step_id.get()], |row| {
             let attempt_id: i64 = row.get(0)?;
-            let run_id_str: String = row.get(1)?;
+            let filament_id_str: String = row.get(1)?;
             let step_id_val: u64 = row.get(2)?;
             let kind_str: String = row.get(3)?;
             let http_status: Option<i64> = row.get(4)?;
             let outcome_json: Option<String> = row.get(5)?;
             let created_at: i64 = row.get(6)?;
 
-            let run_id = parse_run_id(&run_id_str).map_err(to_sqlite_err)?;
+            let filament_id = parse_filament_id(&filament_id_str).map_err(to_sqlite_err)?;
             let step_id = StepId::new(step_id_val).ok_or_else(|| {
                 rusqlite::Error::FromSqlConversionFailure(
                     2,
@@ -821,7 +933,7 @@ impl StepLog {
 
             Ok(StepAttemptRecord {
                 attempt_id,
-                run_id,
+                filament_id,
                 step_id,
                 kind,
                 http_status: http_status.map(|s| s as u16),
@@ -841,7 +953,7 @@ impl StepLog {
     pub fn dump_steps(&self) -> Result<Vec<StepRecord>, StepLogError> {
         let mut stmt = self.conn.prepare(
             r#"
-            SELECT run_id, step_id, credential_id, adapter_id, operation,
+            SELECT filament_id, step_id, credential_id, adapter_id, operation,
                    resource_urn, args_json, idempotency_token, action_hash,
                    hash_version, status, policy_outcome, policy_reason,
                    duplicate_of, created_at, resolved_at, output_json
@@ -886,10 +998,10 @@ impl StepLog {
         Ok(out)
     }
 
-    /// Retrieve all resolved compensation handles for a run (used by LIFO saga rollback).
+    /// Retrieve all resolved compensation handles for a filament (used by LIFO saga rollback).
     pub fn get_resolved_compensations(
         &self,
-        run_id: RunId,
+        filament_id: FilamentId,
         after_step_id: Option<StepId>,
     ) -> Result<Vec<CompensationHandle>, StepLogError> {
         let mut query = String::from(
@@ -897,7 +1009,7 @@ impl StepLog {
             SELECT handle_id, adapter_id, operation, resource_ref,
                    inverse_operation, payload_json, undo_idempotency_token
             FROM compensations
-            WHERE run_id = ?1 AND status = 'RESOLVED'
+            WHERE filament_id = ?1 AND status = 'RESOLVED'
             "#,
         );
         if after_step_id.is_some() {
@@ -906,7 +1018,7 @@ impl StepLog {
         query.push_str(" ORDER BY step_id DESC;");
 
         let mut stmt = self.conn.prepare(&query)?;
-        let run_id_str = run_id.to_string();
+        let filament_id_str = filament_id.to_string();
 
         let mapper = |row: &rusqlite::Row| {
             let handle_id: String = row.get(0)?;
@@ -938,12 +1050,12 @@ impl StepLog {
 
         let mut out = Vec::new();
         if let Some(step) = after_step_id {
-            let rows = stmt.query_map(params![run_id_str, step.get()], mapper)?;
+            let rows = stmt.query_map(params![filament_id_str, step.get()], mapper)?;
             for row in rows {
                 out.push(row?);
             }
         } else {
-            let rows = stmt.query_map(params![run_id_str], mapper)?;
+            let rows = stmt.query_map(params![filament_id_str], mapper)?;
             for row in rows {
                 out.push(row?);
             }
@@ -956,7 +1068,7 @@ impl StepLog {
             .execute(
                 r#"
                 UPDATE compensations
-                SET run_id = (SELECT run_id FROM steps WHERE idempotency_token = ?1),
+                SET filament_id = (SELECT filament_id FROM steps WHERE idempotency_token = ?1),
                     step_id = (SELECT step_id FROM steps WHERE idempotency_token = ?1)
                 WHERE action_token = ?1
                 "#,
@@ -968,7 +1080,7 @@ impl StepLog {
         Ok(())
     }
 
-    /// The undo ran. A later rewind skips this row.
+    /// The undo ran. A later unwind skips this row.
     pub fn mark_compensated(&self, action_token: &str) -> Result<(), StepLogError> {
         let changed = self.conn.execute(
             r#"
@@ -981,6 +1093,106 @@ impl StepLog {
         if changed == 0 {
             return Err(StepLogError::InvalidData(format!(
                 "compensation {action_token} was not resolved"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Compensations newer than `after_step_id`, newest step first.
+    /// `None` returns every resolved or irreversible row in the filament.
+    pub fn unwind_rows(
+        &self,
+        filament_id: FilamentId,
+        after_step_id: Option<StepId>,
+    ) -> Result<Vec<UnwindRow>, StepLogError> {
+        let mut query = String::from(
+            r#"
+            SELECT step_id, status, action_token, adapter_id, operation, resource_ref,
+                   inverse_operation, payload_json, undo_idempotency_token
+            FROM compensations
+            WHERE filament_id = ?1 AND step_id IS NOT NULL
+              AND status IN ('RESOLVED', 'IRREVERSIBLE')
+            "#,
+        );
+        if after_step_id.is_some() {
+            query.push_str(" AND step_id > ?2");
+        }
+        query.push_str(" ORDER BY step_id DESC;");
+        let mut stmt = self.conn.prepare(&query)?;
+        let run = filament_id.to_string();
+        let mapper = |row: &rusqlite::Row| {
+            let step_id: u64 = row.get(0)?;
+            let status: String = row.get(1)?;
+            let action_token: String = row.get(2)?;
+            let operation: String = row.get(4)?;
+            let handle = if status == "RESOLVED" {
+                let adapter_id: String = row.get(3)?;
+                let resource_ref: String = row.get(5)?;
+                let inverse_operation: String = row.get(6)?;
+                let payload_str: String = row.get(7)?;
+                let idempotency_token: String = row.get(8)?;
+                let payload: Value = serde_json::from_str(&payload_str).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        7,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Some(CompensationHandle {
+                    handle_id: action_token.clone(),
+                    adapter_id,
+                    operation: operation.clone(),
+                    resource_ref,
+                    inverse_operation,
+                    payload,
+                    idempotency_token,
+                })
+            } else {
+                None
+            };
+            Ok(UnwindRow {
+                step_id,
+                action_token,
+                status,
+                operation,
+                handle,
+            })
+        };
+        let mut out = Vec::new();
+        if let Some(step) = after_step_id {
+            for row in stmt.query_map(params![run, step.get()], mapper)? {
+                out.push(row?);
+            }
+        } else {
+            for row in stmt.query_map(params![run], mapper)? {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Step ids in this filament that have no inverse.
+    pub fn irreversible_steps(&self, filament_id: FilamentId) -> Result<Vec<u64>, StepLogError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT step_id FROM compensations WHERE filament_id = ?1 AND status = 'IRREVERSIBLE' AND step_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map(params![filament_id.to_string()], |row| row.get(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// The unwind passed this Pivot and did not invent an undo.
+    pub fn mark_bypassed(&self, action_token: &str) -> Result<(), StepLogError> {
+        let changed = self.conn.execute(
+            "UPDATE compensations SET bypassed_at = ?1 WHERE action_token = ?2 AND status = 'IRREVERSIBLE'",
+            params![now_secs(), action_token],
+        )?;
+        if changed == 0 {
+            return Err(StepLogError::InvalidData(format!(
+                "compensation {action_token} is not an irreversible row"
             )));
         }
         Ok(())
@@ -1155,10 +1367,57 @@ impl CompensationLog for StepLog {
             }
         }
     }
+
+    fn record_irreversible(
+        &mut self,
+        mark: &crate::compensation::IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        let now = now_secs();
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM compensations WHERE action_token = ?1;",
+                params![mark.action_token],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| CompensationError::Conflict {
+                action_token: format!("db read error: {e}"),
+            })?;
+        match existing {
+            None => {
+                self.conn
+                    .execute(
+                        r#"
+                        INSERT INTO compensations (
+                            action_token, adapter_id, operation, resource_ref,
+                            inverse_operation, payload_json, status, created_at
+                        ) VALUES (?1, ?2, ?3, ?4, '', '{}', 'IRREVERSIBLE', ?5);
+                        "#,
+                        params![
+                            mark.action_token,
+                            mark.adapter_id,
+                            mark.operation,
+                            mark.resource_ref,
+                            now,
+                        ],
+                    )
+                    .map_err(|e| CompensationError::Conflict {
+                        action_token: format!("{e}"),
+                    })?;
+                self.link_compensation_to_step(&mark.action_token)?;
+                Ok(())
+            }
+            Some(status) if status == "IRREVERSIBLE" => Ok(()),
+            Some(_) => Err(CompensationError::Conflict {
+                action_token: mark.action_token.clone(),
+            }),
+        }
+    }
 }
 
 fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
-    let run_id_str: String = row.get(0)?;
+    let filament_id_str: String = row.get(0)?;
     let step_id_val: u64 = row.get(1)?;
     let credential_id: String = row.get(2)?;
     let adapter_id: String = row.get(3)?;
@@ -1176,7 +1435,7 @@ fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
     let resolved_at: Option<i64> = row.get(15)?;
     let output_json: Option<String> = row.get(16)?;
 
-    let run_id = parse_run_id(&run_id_str).map_err(to_sqlite_err)?;
+    let filament_id = parse_filament_id(&filament_id_str).map_err(to_sqlite_err)?;
     let step_id = StepId::new(step_id_val).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
             1,
@@ -1200,7 +1459,7 @@ fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
     })?;
 
     Ok(StepRecord {
-        run_id,
+        filament_id,
         step_id,
         credential_id,
         adapter_id,
@@ -1220,10 +1479,10 @@ fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
     })
 }
 
-fn parse_run_id(s: &str) -> Result<RunId, StepLogError> {
+fn parse_filament_id(s: &str) -> Result<FilamentId, StepLogError> {
     uuid::Uuid::parse_str(s)
-        .map(RunId::from_uuid)
-        .map_err(|e| StepLogError::InvalidData(format!("invalid uuid for run_id: {e}")))
+        .map(FilamentId::from_uuid)
+        .map_err(|e| StepLogError::InvalidData(format!("invalid uuid for filament_id: {e}")))
 }
 
 fn to_sqlite_err(e: StepLogError) -> rusqlite::Error {
@@ -1258,10 +1517,10 @@ mod tests {
         // Setup: in-memory log, one allowed charge step.
         // Success: get_step is COMMITTED; both illegal SQL statements error.
         let log = StepLog::in_memory().unwrap();
-        let run_id = RunId::new();
+        let filament_id = FilamentId::new();
         let step_id = StepId::FIRST;
         let cred_id = "cred_agent_1";
-        log.ensure_run(run_id, cred_id, None, Some("test_agent"))
+        log.ensure_filament(filament_id, cred_id, None, Some("test_agent"))
             .unwrap();
 
         let args = canonical_json(r#"{"amount": 5000}"#).unwrap();
@@ -1272,7 +1531,7 @@ mod tests {
         // 1. Record pending
         log.record_pending_step(
             StepInsert {
-                run_id,
+                filament_id,
                 step_id,
                 credential_id: cred_id,
                 target: &target,
@@ -1285,28 +1544,28 @@ mod tests {
         )
         .unwrap();
 
-        let record = log.get_step(run_id, step_id).unwrap().unwrap();
+        let record = log.get_step(filament_id, step_id).unwrap().unwrap();
         assert_eq!(record.status, StepStatus::Pending);
 
         // 2. Immutability trigger: DELETE fails
         let del_res = log.conn.execute(
-            "DELETE FROM steps WHERE run_id = ?1;",
-            params![run_id.to_string()],
+            "DELETE FROM steps WHERE filament_id = ?1;",
+            params![filament_id.to_string()],
         );
         assert!(del_res.is_err());
 
         // 3. Commit step
         let out = serde_json::json!({ "id": "ch_123", "paid": true });
-        log.commit_step(run_id, step_id, &out).unwrap();
+        log.commit_step(filament_id, step_id, &out).unwrap();
 
-        let committed = log.get_step(run_id, step_id).unwrap().unwrap();
+        let committed = log.get_step(filament_id, step_id).unwrap().unwrap();
         assert_eq!(committed.status, StepStatus::Committed);
         assert!(committed.output_json.is_some());
 
         // 4. Revert trigger: Cannot transition from COMMITTED back to PENDING or FAILED
         let revert_res = log.conn.execute(
-            "UPDATE steps SET status = 'FAILED' WHERE run_id = ?1 AND step_id = ?2;",
-            params![run_id.to_string(), step_id.get()],
+            "UPDATE steps SET status = 'FAILED' WHERE filament_id = ?1 AND step_id = ?2;",
+            params![filament_id.to_string(), step_id.get()],
         );
         assert!(revert_res.is_err());
     }
@@ -1319,10 +1578,11 @@ mod tests {
         // Setup: in-memory log, one charge, two credential ids.
         // Success: None, then InFlight, then Committed receipt, then None.
         let log = StepLog::in_memory().unwrap();
-        let run_id = RunId::new();
+        let filament_id = FilamentId::new();
         let step_id = StepId::FIRST;
         let cred_id = "cred_agent_1";
-        log.ensure_run(run_id, cred_id, None, None).unwrap();
+        log.ensure_filament(filament_id, cred_id, None, None)
+            .unwrap();
 
         let args = canonical_json(r#"{"amount": 5000}"#).unwrap();
         let target = test_target(&args);
@@ -1338,7 +1598,7 @@ mod tests {
         // Record pending
         log.record_pending_step(
             StepInsert {
-                run_id,
+                filament_id,
                 step_id,
                 credential_id: cred_id,
                 target: &target,
@@ -1362,7 +1622,7 @@ mod tests {
 
         // Commit
         let out = serde_json::json!({ "id": "ch_123" });
-        log.commit_step(run_id, step_id, &out).unwrap();
+        log.commit_step(filament_id, step_id, &out).unwrap();
 
         // Committed match
         let dup_comm = log
@@ -1387,14 +1647,14 @@ mod tests {
         // Purpose: two overlapping PENDING allowed rows with the same hash
         // must not both be in flight. Observe-only (would_have_blocked) is
         // excluded from that unique index, so it can still be recorded.
-        // Setup: two runs, same credential, same hash.
+        // Setup: two filaments, same credential, same hash.
         // Success: second Allowed insert is ConcurrentInFlight; WouldHaveBlocked insert succeeds.
         let log = StepLog::in_memory().unwrap();
-        let run1 = RunId::new();
-        let run2 = RunId::new();
+        let run1 = FilamentId::new();
+        let run2 = FilamentId::new();
         let cred = "cred_1";
-        log.ensure_run(run1, cred, None, None).unwrap();
-        log.ensure_run(run2, cred, None, None).unwrap();
+        log.ensure_filament(run1, cred, None, None).unwrap();
+        log.ensure_filament(run2, cred, None, None).unwrap();
 
         let args = canonical_json(r#"{"amount": 5000}"#).unwrap();
         let target = test_target(&args);
@@ -1403,7 +1663,7 @@ mod tests {
         // First call in flight: allowed
         log.record_pending_step(
             StepInsert {
-                run_id: run1,
+                filament_id: run1,
                 step_id: StepId::FIRST,
                 credential_id: cred,
                 target: &target,
@@ -1419,7 +1679,7 @@ mod tests {
         // Second identical call in flight concurrently: rejected by partial unique index
         let res = log.record_pending_step(
             StepInsert {
-                run_id: run2,
+                filament_id: run2,
                 step_id: StepId::FIRST,
                 credential_id: cred,
                 target: &target,
@@ -1435,7 +1695,7 @@ mod tests {
         // In Observe-Only mode, duplicates are allowed in the log
         let obs_res = log.record_pending_step(
             StepInsert {
-                run_id: run2,
+                filament_id: run2,
                 step_id: StepId::FIRST,
                 credential_id: cred,
                 target: &target,

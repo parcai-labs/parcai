@@ -24,11 +24,13 @@ JsonObject = dict[str, Any]
 class Ec2Instance(TypedDict):
     id: str
     instance_type: str
+    private_ip: str
 
 
 class DnsRecord(TypedDict):
     id: str
     instance_id: str
+    value: str
 
 
 class CloudSnapshot(TypedDict):
@@ -40,7 +42,9 @@ class CloudSnapshot(TypedDict):
 class DeployState(TypedDict, total=False):
     instance_type: str
     instance_id: str
+    private_ip: str
     log: list[str]
+    external: list[str]
 
 
 class LocalCloud:
@@ -52,16 +56,19 @@ class LocalCloud:
         self.slack: list[str] = []
         self._n = 0
 
-    def provision(self, instance_type: str) -> str:
+    def provision(self, instance_type: str) -> tuple[str, str]:
         self._n += 1
         instance_id = f"i-{self._n}"
-        self.ec2.append({"id": instance_id, "instance_type": instance_type})
-        return instance_id
+        private_ip = f"10.0.0.{self._n}"
+        self.ec2.append(
+            {"id": instance_id, "instance_type": instance_type, "private_ip": private_ip}
+        )
+        return instance_id, private_ip
 
-    def create_dns(self, instance_id: str) -> str:
+    def create_dns(self, instance_id: str, private_ip: str) -> str:
         self._n += 1
         record_id = f"dns-{self._n}"
-        self.dns.append({"id": record_id, "instance_id": instance_id})
+        self.dns.append({"id": record_id, "instance_id": instance_id, "value": private_ip})
         return record_id
 
     def notify(self, text: str) -> None:
@@ -115,20 +122,25 @@ class RuntimeCloud:
             raise RuntimeError("runtime kernel reply has no resource id")
         return resource_id
 
-    def provision(self, instance_type: str) -> str:
+    def provision(self, instance_type: str) -> tuple[str, str]:
         reply = self._send({"cmd": "provision_aws_ec2", "instance_type": instance_type})
-        return self._resource_id(reply)
+        private_ip = reply.get("private_ip")
+        if not isinstance(private_ip, str) or not private_ip:
+            raise RuntimeError("runtime kernel provision reply has no private IP")
+        return self._resource_id(reply), private_ip
 
-    def create_dns(self, instance_id: str) -> str:
-        reply = self._send({"cmd": "create_dns_record", "instance_id": instance_id})
+    def create_dns(self, instance_id: str, private_ip: str) -> str:
+        reply = self._send(
+            {
+                "cmd": "create_dns_record",
+                "instance_id": instance_id,
+                "private_ip": private_ip,
+            }
+        )
         return self._resource_id(reply)
 
     def notify(self, text: str) -> None:
         self._send({"cmd": "send_slack_notification", "text": text})
-
-    def rewind_before_first_step(self) -> JsonObject:
-        """The checkpoint before provision maps to runtime step 0."""
-        return self._send({"cmd": "rewind", "keep_through_step": 0})
 
     def snapshot(self) -> CloudSnapshot:
         reply = self._send({"cmd": "resources"})
@@ -140,6 +152,22 @@ class RuntimeCloud:
         return {"ec2": ec2, "dns": dns, "slack": slack}
 
 
+def _external(cloud: LocalCloud | RuntimeCloud) -> list[str]:
+    """What is still in the provider world, shown on the graph state."""
+    observe = getattr(cloud, "observe", None)
+    if callable(observe):
+        return list(observe())
+    snap = cloud.snapshot()
+    lines = [
+        f"ec2 {item['id']} {item['instance_type']} private_ip={item['private_ip']}"
+        for item in snap["ec2"]
+    ]
+    lines += [
+        f"dns {item['id']} -> {item['instance_id']} {item['value']}" for item in snap["dns"]
+    ]
+    return lines or ["no external resources yet"]
+
+
 def _require(state: DeployState, key: str) -> str:
     value = state.get(key)
     if not isinstance(value, str):
@@ -147,22 +175,24 @@ def _require(state: DeployState, key: str) -> str:
     return value
 
 
-def _build(cloud: LocalCloud | RuntimeCloud):
+def _build(cloud: LocalCloud | RuntimeCloud, *, server_checkpointer: bool = False):
     def provision(state: DeployState) -> DeployState:
         instance_type = _require(state, "instance_type")
-        instance_id = cloud.provision(instance_type)
+        instance_id, private_ip = cloud.provision(instance_type)
         return {
             "instance_id": instance_id,
-            "log": state.get("log", []) + [f"ec2:{instance_type}"],
+            "private_ip": private_ip,
+            "log": state.get("log", []) + [f"ec2:{instance_type}:{instance_id}:{private_ip}"],
+            "external": _external(cloud),
         }
 
     def dns(state: DeployState) -> DeployState:
-        cloud.create_dns(_require(state, "instance_id"))
-        return {"log": state.get("log", []) + ["dns"]}
+        cloud.create_dns(_require(state, "instance_id"), _require(state, "private_ip"))
+        return {"log": state.get("log", []) + ["dns"], "external": _external(cloud)}
 
     def slack(state: DeployState) -> DeployState:
         cloud.notify("deployed")
-        return {"log": state.get("log", []) + ["slack"]}
+        return {"log": state.get("log", []) + ["slack"], "external": _external(cloud)}
 
     graph = StateGraph(DeployState)
     graph.add_node("provision_aws_ec2", provision)
@@ -172,14 +202,17 @@ def _build(cloud: LocalCloud | RuntimeCloud):
     graph.add_edge("provision_aws_ec2", "create_dns_record")
     graph.add_edge("create_dns_record", "send_slack_notification")
     graph.add_edge("send_slack_notification", END)
+    # langgraph dev stores checkpoints itself. A second saver would hide them from Studio.
+    if server_checkpointer:
+        return graph.compile(interrupt_before=["send_slack_notification"])
     return graph.compile(
         checkpointer=InMemorySaver(),
         interrupt_before=["send_slack_notification"],
     )
 
 
-def run_until_slack_pause(cloud: LocalCloud | RuntimeCloud, *, rewind: bool) -> CloudSnapshot:
-    """Run the deploy, pause before Slack, rewind to the first step as t3.large."""
+def run_until_slack_pause(cloud: LocalCloud | RuntimeCloud) -> CloudSnapshot:
+    """Run the deploy, pause before Slack, then resume from the first step."""
     app = _build(cloud)
     config: RunnableConfig = {"configurable": {"thread_id": "deploy-1"}}
     app.invoke({"instance_type": "t3.micro", "log": []}, config)
@@ -187,9 +220,6 @@ def run_until_slack_pause(cloud: LocalCloud | RuntimeCloud, *, rewind: bool) -> 
     before_provision = next(
         snap for snap in history if snap.next == ("provision_aws_ec2",)
     )
-    if rewind and isinstance(cloud, RuntimeCloud):
-        # The shim sees the checkpoint move back to before step 1.
-        cloud.rewind_before_first_step()
     fork = app.update_state(before_provision.config, {"instance_type": "t3.large"})
     app.invoke(None, fork)
     return cloud.snapshot()

@@ -1,0 +1,8 @@
+{
+  "dependencies": ["."],
+  "graphs": {
+    "time_travel": "./vanilla_demo/time_travel_live.py:graph",
+    "time_travel_runtime": "./vanilla_demo/time_travel_live.py:graph_runtime"
+  },
+  "env": ".env"
+}

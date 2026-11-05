@@ -563,6 +563,15 @@ impl CompensationLog for UnavailableLog {
             action_token: action_token.into(),
         })
     }
+
+    fn record_irreversible(
+        &mut self,
+        mark: &agent_runtime::IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        Err(CompensationError::Conflict {
+            action_token: mark.action_token.clone(),
+        })
+    }
 }
 
 impl StepSink for UnavailableLog {}
@@ -618,7 +627,10 @@ fn irreversible_call_is_dispatched_with_nothing_to_unwind() {
     assert!(dispatched.output.is_ok());
     assert_eq!(dispatched.compensation, CompensationStatus::Irreversible);
     assert_eq!(adapter.remote.borrow().len(), 1);
-    assert!(stack.entries().is_empty());
+    assert!(matches!(
+        stack.get("tok-email"),
+        Some(agent_runtime::CompensationEntry::Irreversible(_))
+    ));
 }
 
 #[test]

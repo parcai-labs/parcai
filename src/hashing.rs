@@ -2,12 +2,12 @@
 //!
 //! Derives values only; the step log stores them and does all lookups.
 //!
-//! - The **idempotency token** is sent to the provider. It covers the run and
+//! - The **idempotency token** is sent to the provider. It covers the filament and
 //!   step, so a retry of the same step reuses it and a deliberate repeat in a
 //!   new step gets a new one.
 //! - The **action hash** never leaves the runtime. It covers the caller's
-//!   credential instead of the run and step, so an identical mutation in a new
-//!   step, or a new run after a reconnect, produces the same hash.
+//!   credential instead of the filament and step, so an identical mutation in a new
+//!   step, or a new filament after a reconnect, produces the same hash.
 //!
 //! Both are SHA-256 over length-prefixed fields behind a versioned domain tag,
 //! hex-encoded (64 characters). Retries must reuse the token stored in the step
@@ -27,16 +27,16 @@ const ACTION_HASH_TAG: &str = "ar.action.v1";
 /// Largest integer every JSON implementation represents exactly (2^53 - 1).
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
-/// Runtime-issued identifier for one run. UUIDv7, so IDs sort by creation time.
+/// Runtime-issued identifier for one filament. UUIDv7, so IDs sort by creation time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct RunId(Uuid);
+pub struct FilamentId(Uuid);
 
-impl RunId {
+impl FilamentId {
     pub fn new() -> Self {
         Self(Uuid::now_v7())
     }
 
-    /// Rehydrate a run ID read back from the step log.
+    /// Rehydrate a filament id read back from the step log.
     pub fn from_uuid(uuid: Uuid) -> Self {
         Self(uuid)
     }
@@ -44,22 +44,26 @@ impl RunId {
     pub fn as_uuid(&self) -> Uuid {
         self.0
     }
+
+    pub fn parse(text: &str) -> Result<Self, uuid::Error> {
+        Ok(Self(Uuid::parse_str(text)?))
+    }
 }
 
-impl Default for RunId {
+impl Default for FilamentId {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl fmt::Display for RunId {
+impl fmt::Display for FilamentId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// Position of a step within its run, counting from 1. Unique only together
-/// with its [`RunId`].
+/// Position of a step within its filament, counting from 1. Unique only together
+/// with its [`FilamentId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct StepId(u64);
 
@@ -123,9 +127,13 @@ pub fn canonical_json(raw: &str) -> Result<CanonicalArgs, CanonicalJsonError> {
 }
 
 /// Token the provider uses to recognize a repeated request.
-pub fn idempotency_token(run_id: RunId, step_id: StepId, target: &ActionTarget<'_>) -> String {
+pub fn idempotency_token(
+    filament_id: FilamentId,
+    step_id: StepId,
+    target: &ActionTarget<'_>,
+) -> String {
     let mut hasher = FieldHasher::new(IDEMPOTENCY_TOKEN_TAG);
-    hasher.field(run_id.0.as_bytes());
+    hasher.field(filament_id.0.as_bytes());
     hasher.field(&step_id.0.to_be_bytes());
     hasher.target(target);
     hasher.finish()
@@ -322,8 +330,8 @@ mod tests {
         canonical_json(raw).unwrap().0
     }
 
-    fn run() -> RunId {
-        RunId::from_uuid(Uuid::parse_str("01920000-0000-7000-8000-000000000001").unwrap())
+    fn filament() -> FilamentId {
+        FilamentId::from_uuid(Uuid::parse_str("01920000-0000-7000-8000-000000000001").unwrap())
     }
 
     fn target<'a>(args: &'a CanonicalArgs, urn: &'a str) -> ActionTarget<'a> {
@@ -407,14 +415,14 @@ mod tests {
         let args = canon_args(r#"{"amount":100}"#);
         let t = target(&args, "stripe:acct_1:charges");
         let step3 = StepId::new(3).unwrap();
-        let token = idempotency_token(run(), step3, &t);
+        let token = idempotency_token(filament(), step3, &t);
         assert_eq!(token.len(), 64);
         assert!(token
             .bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
-        assert_eq!(token, idempotency_token(run(), step3, &t));
-        assert_ne!(token, idempotency_token(run(), step3.next(), &t));
-        assert_ne!(token, idempotency_token(RunId::new(), step3, &t));
+        assert_eq!(token, idempotency_token(filament(), step3, &t));
+        assert_ne!(token, idempotency_token(filament(), step3.next(), &t));
+        assert_ne!(token, idempotency_token(FilamentId::new(), step3, &t));
     }
 
     #[test]
@@ -458,7 +466,7 @@ mod tests {
         let args = canon_args(r#"{"currency":"usd","amount":100}"#);
         let t = target(&args, "stripe:acct_1:charges");
         assert_eq!(
-            idempotency_token(run(), StepId::FIRST, &t),
+            idempotency_token(filament(), StepId::FIRST, &t),
             "693fd5baad4920ff04ad149e8397a78304a70c2c2f9eb0932df1662ff6a900a9"
         );
         assert_eq!(
@@ -468,8 +476,8 @@ mod tests {
     }
 
     #[test]
-    fn run_ids_are_uuid_v7() {
-        assert_eq!(RunId::new().as_uuid().get_version_num(), 7);
+    fn filament_ids_are_uuid_v7() {
+        assert_eq!(FilamentId::new().as_uuid().get_version_num(), 7);
     }
 
     #[test]

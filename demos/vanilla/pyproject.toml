@@ -10,6 +10,7 @@ dependencies = [
     "langchain-core>=0.3",
     "python-dotenv>=1.0",
     "stripe>=11",
+    "boto3>=1.35",
 ]
 
 [project.optional-dependencies]
