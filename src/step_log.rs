@@ -127,7 +127,7 @@ pub struct StepInsert<'a> {
 }
 
 /// Writes `steps` rows around dispatch. The in-memory compensation stack
-/// no-ops; [`StepLog`] records PENDING then COMMITTED or FAILED.
+/// no-ops; [`ParcaiDb`] records PENDING then COMMITTED or FAILED.
 pub trait StepSink {
     fn begin_step(
         &self,
@@ -150,7 +150,7 @@ pub trait StepSink {
 
     /// Append one execute or probe row for a step that [`Self::begin_step`] wrote.
     ///
-    /// The in-memory compensation stack no-ops. [`StepLog`] writes `step_attempts`.
+    /// The in-memory compensation stack no-ops. [`ParcaiDb`] writes `step_attempts`.
     fn append_attempt(
         &self,
         filament_id: FilamentId,
@@ -172,7 +172,7 @@ fn step_log_adapter_error(err: StepLogError) -> crate::adapter::AdapterError {
     }
 }
 
-impl StepSink for StepLog {
+impl StepSink for ParcaiDb {
     fn begin_step(
         &self,
         insert: StepInsert<'_>,
@@ -351,11 +351,11 @@ impl From<serde_json::Error> for StepLogError {
 }
 
 /// Append-only step log and WAL audit store backed by SQLite.
-pub struct StepLog {
+pub struct ParcaiDb {
     conn: Connection,
 }
 
-impl StepLog {
+impl ParcaiDb {
     /// Open an existing step log without creating tables.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StepLogError> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -581,6 +581,31 @@ impl StepLog {
             BEGIN
                 SELECT RAISE(ABORT, 'compensations is append-only: DELETE not permitted');
             END;
+
+            -- Operator controls on a filament (sever now; mend post-MVP). Not
+            -- steps: they take no step id and unwind never walks them. The
+            -- newest row per filament is its current state.
+            CREATE TABLE IF NOT EXISTS filament_controls (
+                control_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                filament_id TEXT NOT NULL REFERENCES filaments(filament_id),
+                kind TEXT NOT NULL CHECK (kind IN ('sever')),
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_filament_controls_filament
+                ON filament_controls (filament_id, control_id);
+
+            CREATE TRIGGER IF NOT EXISTS forbid_filament_control_delete
+            BEFORE DELETE ON filament_controls
+            BEGIN
+                SELECT RAISE(ABORT, 'filament_controls is append-only: DELETE not permitted');
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS forbid_filament_control_update
+            BEFORE UPDATE ON filament_controls
+            BEGIN
+                SELECT RAISE(ABORT, 'filament_controls entries are immutable');
+            END;
             "#,
         )?;
         Ok(())
@@ -636,6 +661,28 @@ impl StepLog {
             )
             .optional()?;
         found.map(|id| parse_filament_id(&id)).transpose()
+    }
+
+    /// Append a sever for this filament. It survives a restart.
+    pub fn record_sever(&self, filament_id: FilamentId) -> Result<(), StepLogError> {
+        self.conn.execute(
+            "INSERT INTO filament_controls (filament_id, kind, created_at) VALUES (?1, 'sever', ?2)",
+            params![filament_id.to_string(), now_secs()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether the newest control row for this filament is a sever.
+    pub fn is_severed(&self, filament_id: FilamentId) -> Result<bool, StepLogError> {
+        let kind: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT kind FROM filament_controls WHERE filament_id = ?1 ORDER BY control_id DESC LIMIT 1",
+                params![filament_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(kind.as_deref() == Some("sever"))
     }
 
     /// Highest step id recorded for this filament, or 0 before its first step.
@@ -1235,7 +1282,7 @@ impl StepLog {
     }
 }
 
-impl CompensationLog for StepLog {
+impl CompensationLog for ParcaiDb {
     fn record_pending(&mut self, pending: &PendingCompensation) -> Result<(), CompensationError> {
         let now = now_secs();
         let payload_json =
@@ -1552,7 +1599,7 @@ mod tests {
         // reject DELETE and reject changing a COMMITTED row back to FAILED.
         // Setup: in-memory log, one allowed charge step.
         // Success: get_step is COMMITTED; both illegal SQL statements error.
-        let log = StepLog::in_memory().unwrap();
+        let log = ParcaiDb::in_memory().unwrap();
         let filament_id = FilamentId::new();
         let step_id = StepId::FIRST;
         let cred_id = "cred_agent_1";
@@ -1613,7 +1660,7 @@ mod tests {
         // credential does not match.
         // Setup: in-memory log, one charge, two credential ids.
         // Success: None, then InFlight, then Committed receipt, then None.
-        let log = StepLog::in_memory().unwrap();
+        let log = ParcaiDb::in_memory().unwrap();
         let filament_id = FilamentId::new();
         let step_id = StepId::FIRST;
         let cred_id = "cred_agent_1";
@@ -1685,7 +1732,7 @@ mod tests {
         // excluded from that unique index, so it can still be recorded.
         // Setup: two filaments, same credential, same hash.
         // Success: second Allowed insert is ConcurrentInFlight; WouldHaveBlocked insert succeeds.
-        let log = StepLog::in_memory().unwrap();
+        let log = ParcaiDb::in_memory().unwrap();
         let run1 = FilamentId::new();
         let run2 = FilamentId::new();
         let cred = "cred_1";
@@ -1747,11 +1794,11 @@ mod tests {
 
     #[test]
     fn durable_compensation_log_contract() {
-        // Purpose: StepLog implements CompensationLog on disk the same way
+        // Purpose: ParcaiDb implements CompensationLog on disk the same way
         // the in-memory stack does: record pending, resolve, discard.
         // Setup: in-memory log, one pending compensation.
         // Success: resolve then a second resolve is NotPending.
-        let mut log = StepLog::in_memory().unwrap();
+        let mut log = ParcaiDb::in_memory().unwrap();
 
         let pending = PendingCompensation {
             action_token: "token_123".into(),

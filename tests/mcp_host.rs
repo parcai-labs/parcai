@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use agent_runtime::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, StartedInstance};
 use agent_runtime::mcp::ToolHost;
-use agent_runtime::{AdapterError, StepLog};
+use agent_runtime::{AdapterError, ParcaiDb};
 
 #[derive(Default)]
 struct State {
@@ -101,7 +101,7 @@ fn tools_call_does_not_offer_a_rewind_tool() {
         },
         scripted.clone(),
     );
-    let mut host = ToolHost::new(adapter, StepLog::open(dir.join("steps.db")).unwrap());
+    let mut host = ToolHost::new(adapter, ParcaiDb::open(dir.join("steps.db")).unwrap());
     let listed = host
         .handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
         .unwrap();
@@ -144,12 +144,12 @@ fn sever_refuses_later_tool_calls_and_leaves_resources() {
         },
         scripted.clone(),
     );
-    let mut host = ToolHost::new(adapter, StepLog::open(dir.join("steps.db")).unwrap());
+    let mut host = ToolHost::new(adapter, ParcaiDb::open(dir.join("steps.db")).unwrap());
     host.handle(
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provision_aws_ec2","arguments":{"instance_type":"t3.micro"}}}"#,
     )
     .unwrap();
-    host.sever(host.filament_id());
+    host.sever(host.filament_id()).unwrap();
     let refused = host
         .handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"provision_aws_ec2","arguments":{"instance_type":"t3.large"}}}"#,
@@ -186,7 +186,7 @@ fn parcai_chooses_the_filament_and_steps_count_per_filament() {
             },
             scripted.clone(),
         ),
-        StepLog::open(&db).unwrap(),
+        ParcaiDb::open(&db).unwrap(),
     );
     let anonymous = uuid::Uuid::now_v7().to_string();
     let anon_meta = serde_json::json!({"parcai/filament_id": anonymous});
@@ -224,12 +224,69 @@ fn parcai_chooses_the_filament_and_steps_count_per_filament() {
     );
     assert!(unknown.contains("unknown filament"));
 
-    host.sever(agent_runtime::hashing::FilamentId::parse(&anonymous).unwrap());
+    host.sever(agent_runtime::hashing::FilamentId::parse(&anonymous).unwrap())
+        .unwrap();
     assert!(scoped_call(&mut host, "t3.large", &anon_meta).contains("severed"));
     assert_eq!(
         scoped_provision(&mut host, "t3.large", &label_meta)["step"],
         4
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_sever_survives_a_restart_and_a_severed_label_stays_blocked() {
+    // Sever is recorded in the runtime database, so restarting parcai does not
+    // reopen a severed filament (owner 2026-11-06). A label always maps back
+    // to its first filament, so a severed label stays blocked. Setup: one call
+    // labeled "deploy-1", sever that filament, then a new host on the same
+    // file. Success: "deploy-1" is refused with a hint to use a new
+    // X-Parcai-Filament value, "deploy-2" still runs, and no instance was
+    // started for the refused call.
+    let dir = std::env::temp_dir().join(format!("mcp-durable-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("parcai.db");
+    let scripted = Scripted {
+        state: Rc::new(State::default()),
+    };
+    let host_of = || {
+        ToolHost::new(
+            AwsAdapter::new(
+                AwsSettings {
+                    region: "us-east-1".into(),
+                    image_id: "ami-test".into(),
+                    hosted_zone_id: "ZTEST".into(),
+                    subnet_id: None,
+                },
+                scripted.clone(),
+            ),
+            ParcaiDb::open(&db).unwrap(),
+        )
+    };
+    let deploy_1 = serde_json::json!({"parcai/filament": "deploy-1"});
+
+    let mut before = host_of();
+    let first = scoped_provision(&mut before, "t3.micro", &deploy_1);
+    let filament =
+        agent_runtime::hashing::FilamentId::parse(first["filament_id"].as_str().unwrap()).unwrap();
+    before.sever(filament).unwrap();
+    drop(before);
+
+    let mut after = host_of();
+    let refused: serde_json::Value =
+        serde_json::from_str(&scoped_call(&mut after, "t3.large", &deploy_1)).unwrap();
+    assert_eq!(refused["error"]["code"], -32001);
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("severed"));
+    assert!(message.contains("new X-Parcai-Filament"));
+    assert_eq!(scripted.state.instances.borrow().len(), 1);
+
+    let other = scoped_provision(
+        &mut after,
+        "t3.large",
+        &serde_json::json!({"parcai/filament": "deploy-2"}),
+    );
+    assert_eq!(other["step"], 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -314,7 +371,7 @@ fn one_server_process_is_one_run_and_each_result_names_it() {
                     state: Rc::new(State::default()),
                 },
             ),
-            StepLog::open(&db).unwrap(),
+            ParcaiDb::open(&db).unwrap(),
         )
     };
     let mut first = host_of();
@@ -332,7 +389,7 @@ fn one_server_process_is_one_run_and_each_result_names_it() {
     let other = provision(&mut second, "t3.micro", serde_json::json!({}));
     assert_ne!(other["filament_id"], step1["filament_id"]);
 
-    let runs = StepLog::open(&db).unwrap().list_filaments().unwrap();
+    let runs = ParcaiDb::open(&db).unwrap().list_filaments().unwrap();
     assert_eq!(runs.len(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }

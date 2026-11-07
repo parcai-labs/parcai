@@ -14,7 +14,7 @@ use agent_runtime::cli::{parse_cli, sever_preview};
 use agent_runtime::control::{ask, ControlCommand};
 use agent_runtime::hashing::FilamentId;
 use agent_runtime::proxy::spin_socket_path;
-use agent_runtime::{confirmed, plan_unwind, CliCommand, StepLog};
+use agent_runtime::{confirmed, plan_unwind, CliCommand, ParcaiDb};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -25,8 +25,8 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let Some(database) = env::var_os("AGENT_RUNTIME_DB") else {
-        eprintln!("set AGENT_RUNTIME_DB to the step log");
+    let Some(database) = env::var_os("PARCAI_DB") else {
+        eprintln!("set PARCAI_DB to the runtime database");
         return ExitCode::from(2);
     };
     let database = std::path::PathBuf::from(database);
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
                 eprintln!("filament_id is not a runtime id");
                 return ExitCode::from(2);
             };
-            let log = match StepLog::open_readonly(&database) {
+            let log = match ParcaiDb::open_readonly(&database) {
                 Ok(log) => log,
                 Err(error) => {
                     eprintln!("step log: {error}");
@@ -186,7 +186,7 @@ fn ask_spin(database: &std::path::Path, line: &str) -> Result<String, String> {
 }
 
 fn print_filaments(database: &std::path::Path) -> ExitCode {
-    let log = match StepLog::open_readonly(database) {
+    let log = match ParcaiDb::open_readonly(database) {
         Ok(log) => log,
         Err(error) => {
             eprintln!("step log: {error}");
@@ -216,7 +216,7 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
 }
 
 fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
-    let log = match StepLog::open_readonly(database) {
+    let log = match ParcaiDb::open_readonly(database) {
         Ok(log) => log,
         Err(error) => {
             eprintln!("step log: {error}");

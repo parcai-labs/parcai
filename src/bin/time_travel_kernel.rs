@@ -7,9 +7,9 @@ use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 
 use agent_runtime::{
-    canonical_json, dispatch, ActionTarget, AdapterError, DispatchEnvelope, FilamentId,
+    canonical_json, dispatch, ActionTarget, AdapterError, DispatchEnvelope, FilamentId, ParcaiDb,
     PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId,
-    StepInsert, StepLog, VerifiedEnvelope,
+    StepInsert, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -176,7 +176,7 @@ impl ResourceAdapter for DemoAdapter {
 }
 
 struct Session {
-    log: StepLog,
+    log: ParcaiDb,
     filament_id: FilamentId,
     next_step: u64,
     adapter: DemoAdapter,
@@ -186,7 +186,7 @@ impl Session {
     fn open() -> Self {
         let dir = std::env::temp_dir().join(format!("time-travel-{}", uuid_nonce()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let log = StepLog::open(dir.join("steps.db")).expect("step log");
+        let log = ParcaiDb::open(dir.join("steps.db")).expect("step log");
         let filament_id = FilamentId::new();
         log.ensure_filament(filament_id, "demo", None, Some("langgraph"))
             .expect("filament");

@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use crate::adapter::{AdapterError, CompensationHandle, DispatchEnvelope, ResourceAdapter};
 use crate::dispatch::dispatch;
 use crate::hashing::{FilamentId, StepId};
-use crate::step_log::{StepLog, StepLogError};
+use crate::step_log::{ParcaiDb, StepLogError};
 
 /// Which Pivots an unwind may pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,7 +66,7 @@ pub struct UnwindPlan {
 
 /// Describe the undo set. Nothing is dispatched.
 pub fn plan_unwind(
-    log: &StepLog,
+    log: &ParcaiDb,
     filament_id: FilamentId,
     keep_step: Option<u64>,
     pivots: PivotPass,
@@ -104,7 +104,7 @@ pub fn plan_unwind(
 /// Undo committed side effects after `request.keep_through`.
 pub fn unwind_filament<A>(
     adapter: &A,
-    log: &mut StepLog,
+    log: &mut ParcaiDb,
     filament_id: FilamentId,
     request: UnwindRequest,
 ) -> Result<UnwindReport, AdapterError>

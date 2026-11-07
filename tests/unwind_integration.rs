@@ -4,8 +4,9 @@ use std::cell::RefCell;
 
 use agent_runtime::{
     canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, CompensationHandle,
-    DispatchEnvelope, FilamentId, PendingCompensation, PivotPass, PolicyOutcome, ProbeOutcome,
-    ProbeResult, ResourceAdapter, StepId, StepInsert, StepLog, UnwindRequest, VerifiedEnvelope,
+    DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass, PolicyOutcome,
+    ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, UnwindRequest,
+    VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -110,7 +111,7 @@ impl ResourceAdapter for WorldAdapter {
 }
 
 fn commit(
-    log: &mut StepLog,
+    log: &mut ParcaiDb,
     adapter: &WorldAdapter,
     filament_id: FilamentId,
     step: u64,
@@ -156,7 +157,7 @@ fn unwind_before_the_first_step_undoes_dns_then_the_instance() {
     // and both are gone.
     let dir = std::env::temp_dir().join(format!("rewind-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut log = StepLog::open(dir.join("steps.db")).unwrap();
+    let mut log = ParcaiDb::open(dir.join("steps.db")).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
@@ -193,7 +194,7 @@ fn irreversible_call_leaves_a_row_the_rewind_can_see() {
     let dir = std::env::temp_dir().join(format!("pivot-row-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("steps.db");
-    let mut log = StepLog::open(&db).unwrap();
+    let mut log = ParcaiDb::open(&db).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
@@ -216,10 +217,10 @@ fn irreversible_call_leaves_a_row_the_rewind_can_see() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-fn open_log(label: &str) -> (std::path::PathBuf, StepLog, FilamentId, WorldAdapter) {
+fn open_log(label: &str) -> (std::path::PathBuf, ParcaiDb, FilamentId, WorldAdapter) {
     let dir = std::env::temp_dir().join(format!("{label}-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
-    let log = StepLog::open(dir.join("steps.db")).unwrap();
+    let log = ParcaiDb::open(dir.join("steps.db")).unwrap();
     let filament_id = FilamentId::new();
     let adapter = WorldAdapter {
         ec2: RefCell::new(Vec::new()),

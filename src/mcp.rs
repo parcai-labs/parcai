@@ -6,8 +6,6 @@
 //! `parcai/filament` is the raw `X-Parcai-Filament` header. A call with
 //! neither uses the filament this process minted at start.
 
-use std::collections::BTreeSet;
-
 use serde_json::{json, Value};
 
 use crate::adapter::ResourceAdapter;
@@ -16,22 +14,25 @@ use crate::dispatch::dispatch;
 use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
-use crate::step_log::{PolicyOutcome, StepInsert, StepLog};
+use crate::step_log::{ParcaiDb, PolicyOutcome, StepInsert};
 use crate::unwind::{unwind_filament, UnwindReport, UnwindRequest};
 
 /// Stored label prefix for header values that are not runtime ids, so a
 /// header label cannot match a filament this host labeled itself.
 const HEADER_LABEL: &str = "header:";
 
+/// A label maps back to its first filament, so a severed label stays severed.
+const SEVERED_MESSAGE: &str =
+    "filament is severed. Pass a new X-Parcai-Filament value to start a new filament.";
+
 pub struct ToolHost<C: AwsCloud> {
     adapter: AwsAdapter<C>,
-    log: StepLog,
+    log: ParcaiDb,
     filament_id: FilamentId,
-    severed: BTreeSet<FilamentId>,
 }
 
 impl<C: AwsCloud> ToolHost<C> {
-    pub fn new(adapter: AwsAdapter<C>, log: StepLog) -> Self {
+    pub fn new(adapter: AwsAdapter<C>, log: ParcaiDb) -> Self {
         let filament_id = FilamentId::new();
         log.ensure_filament(filament_id, "mcp", None, Some("mcp"))
             .expect("filament");
@@ -39,7 +40,6 @@ impl<C: AwsCloud> ToolHost<C> {
             adapter,
             log,
             filament_id,
-            severed: BTreeSet::new(),
         }
     }
 
@@ -67,8 +67,10 @@ impl<C: AwsCloud> ToolHost<C> {
                     Ok(filament_id) => filament_id,
                     Err(message) => return Some(jsonrpc_error(id, -32602, &message)),
                 };
-                if self.severed.contains(&filament_id) {
-                    return Some(jsonrpc_error(id, -32001, "filament is severed"));
+                match self.log.is_severed(filament_id) {
+                    Ok(false) => {}
+                    Ok(true) => return Some(jsonrpc_error(id, -32001, SEVERED_MESSAGE)),
+                    Err(error) => return Some(jsonrpc_error(id, -32603, &error.to_string())),
                 }
                 self.call_tool(filament_id, params)
             }
@@ -200,8 +202,10 @@ impl<C: AwsCloud> ToolHost<C> {
     }
 
     /// Refuse later harness requests on this filament. Resources stay where they are.
-    pub fn sever(&mut self, filament_id: FilamentId) {
-        self.severed.insert(filament_id);
+    pub fn sever(&mut self, filament_id: FilamentId) -> Result<(), String> {
+        self.log
+            .record_sever(filament_id)
+            .map_err(|error| error.to_string())
     }
 
     /// Operator unwind. The CLI reaches this through the socket.

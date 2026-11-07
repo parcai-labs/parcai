@@ -10,7 +10,7 @@ use agent_runtime::adapters::aws::{
 };
 use agent_runtime::{
     canonical_json, dispatch, unwind_filament, ActionTarget, DispatchEnvelope, FilamentId,
-    PolicyOutcome, ResourceAdapter, StepId, StepInsert, StepLog,
+    ParcaiDb, PolicyOutcome, ResourceAdapter, StepId, StepInsert,
 };
 use serde_json::{json, Value};
 
@@ -52,7 +52,7 @@ fn sandbox_rewind_removes_the_instance_and_dns_record() {
     };
     let dir = std::env::temp_dir().join(format!("aws-live-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut log = StepLog::open(dir.join("steps.db")).unwrap();
+    let mut log = ParcaiDb::open(dir.join("steps.db")).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "sandbox", None, None)
         .unwrap();
@@ -99,7 +99,7 @@ fn sandbox_rewind_removes_the_instance_and_dns_record() {
 }
 
 fn commit(
-    log: &mut StepLog,
+    log: &mut ParcaiDb,
     adapter: &AwsAdapter<SdkCloud>,
     filament_id: FilamentId,
     step: u64,

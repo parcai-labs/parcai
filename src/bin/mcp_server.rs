@@ -13,19 +13,19 @@ use agent_runtime::control::{
     ControlCommand,
 };
 use agent_runtime::mcp::ToolHost;
-use agent_runtime::StepLog;
+use agent_runtime::ParcaiDb;
 
 fn main() {
     let settings = AwsSettings::from_env().expect("AWS_REGION, AWS_AMI, and AWS_HOSTED_ZONE_ID");
     let cloud = SdkCloud::from_env().expect("AWS credentials");
     let adapter = AwsAdapter::new(settings, cloud);
-    let path = std::env::var("AGENT_RUNTIME_DB").unwrap_or_else(|_| {
+    let path = std::env::var("PARCAI_DB").unwrap_or_else(|_| {
         let dir = std::env::temp_dir().join(format!("mcp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("db dir");
         dir.join("steps.db").display().to_string()
     });
     let database = std::path::PathBuf::from(&path);
-    let log = StepLog::open(&database).expect("step log");
+    let log = ParcaiDb::open(&database).expect("step log");
     let runtime = Arc::new(Runtime::new(ToolHost::new(adapter, log)));
     let socket_runtime = Arc::clone(&runtime);
     let socket = socket_path(&database);
@@ -78,8 +78,10 @@ impl<C: AwsCloud + Send + 'static> Runtime<C> {
                 if !host.knows(filament_id) {
                     return encode_error("filament_id is not in this step log");
                 }
-                host.sever(filament_id);
-                encode_severed()
+                match host.sever(filament_id) {
+                    Ok(()) => encode_severed(),
+                    Err(error) => encode_error(&error),
+                }
             }
         }
     }

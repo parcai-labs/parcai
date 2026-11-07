@@ -12,8 +12,8 @@ use std::time::Duration;
 use agent_runtime::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DispatchEnvelope, DuplicateMatch,
-    FilamentId, PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter,
-    StepId, StepInsert, StepLog, StepStatus, VerifiedEnvelope,
+    FilamentId, ParcaiDb, PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult,
+    ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -114,7 +114,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
 
-    let mut log = StepLog::open(&db_path).unwrap();
+    let mut log = ParcaiDb::open(&db_path).unwrap();
 
     let filament_id = FilamentId::new();
     let cred_id = "cred_service_alpha";
@@ -159,7 +159,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
     )
     .unwrap();
 
-    // 3. Dispatch through dispatch() using the SQLite StepLog as the CompensationLog
+    // 3. Dispatch through dispatch() using the SQLite ParcaiDb as the CompensationLog
     let envelope = DispatchEnvelope::new(
         "stripe",
         "charges.create",
@@ -227,7 +227,7 @@ fn dispatch_inject_failure_discards_compensation_in_sqlite() {
     // call happens, so the undo entry must be discarded.
     // Setup: in-memory log, adapter whose inject() fails.
     // Success: dispatch returns that inject error; compensation log has no pending row.
-    let mut log = StepLog::in_memory().unwrap();
+    let mut log = ParcaiDb::in_memory().unwrap();
     let mut adapter = MockAdapter::new("stripe");
     adapter.fail_inject = true;
 
@@ -265,7 +265,7 @@ fn observe_only_mode_records_and_reports_would_have_blocked() {
     // would-have-blocked report, without refusing the insert.
     // Setup: in-memory log, one PENDING row flagged would_have_blocked.
     // Success: report has one row for that adapter, operation, and reason.
-    let log = StepLog::in_memory().unwrap();
+    let log = ParcaiDb::in_memory().unwrap();
     let filament_id = FilamentId::new();
     let cred_id = "cred_observed";
     log.ensure_filament(filament_id, cred_id, None, None)
@@ -331,7 +331,7 @@ impl ResourceAdapter for ExecuteSeesPendingAdapter {
     }
 
     fn execute(&self, _envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
-        let reader = StepLog::open(&self.db_path).expect("second connection to the WAL file");
+        let reader = ParcaiDb::open(&self.db_path).expect("second connection to the WAL file");
         let status = reader
             .get_step(self.filament_id, self.step_id)
             .expect("step lookup")
@@ -387,7 +387,7 @@ fn dispatch_writes_pending_before_execute_then_committed() {
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
 
-    let mut log = StepLog::open(&db_path).unwrap();
+    let mut log = ParcaiDb::open(&db_path).unwrap();
     let filament_id = FilamentId::new();
     let cred_id = "cred_tdd";
     log.ensure_filament(filament_id, cred_id, None, None)
@@ -597,11 +597,43 @@ impl ResourceAdapter for LostResponseAdapter {
     }
 }
 
-fn open_lost_response_log(label: &str) -> (StepLog, FilamentId) {
+#[test]
+fn a_sever_is_its_own_append_only_row_and_is_not_a_step() {
+    // Sever lives in the runtime database but not in the steps table (owner
+    // 2026-11-06), so unwind and step numbering never see it. Setup: a filament
+    // with no steps, severed, then the file reopened. Success: it reads as
+    // severed after reopening, its step count is still 0, a second filament is
+    // not severed, and the sever row can be neither deleted nor edited.
+    let dir = std::env::temp_dir().join(format!("agent_runtime_sever_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let severed = FilamentId::new();
+    let other = FilamentId::new();
+    {
+        let log = ParcaiDb::open(&db_path).unwrap();
+        log.ensure_filament(severed, "cred", None, None).unwrap();
+        log.ensure_filament(other, "cred", None, None).unwrap();
+        log.record_sever(severed).unwrap();
+    }
+
+    let log = ParcaiDb::open(&db_path).unwrap();
+    assert!(log.is_severed(severed).unwrap());
+    assert!(!log.is_severed(other).unwrap());
+    assert_eq!(log.last_step(severed).unwrap(), 0);
+
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    assert!(raw.execute("DELETE FROM filament_controls", []).is_err());
+    assert!(raw
+        .execute("UPDATE filament_controls SET kind = 'mend'", [])
+        .is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn open_lost_response_log(label: &str) -> (ParcaiDb, FilamentId) {
     let temp_dir =
         std::env::temp_dir().join(format!("agent_runtime_{label}_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
-    let log = StepLog::open(temp_dir.join("step_log.db")).unwrap();
+    let log = ParcaiDb::open(temp_dir.join("step_log.db")).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "cred_lost", None, None)
         .unwrap();
@@ -610,7 +642,7 @@ fn open_lost_response_log(label: &str) -> (StepLog, FilamentId) {
 
 fn dispatch_lost_response(
     adapter: &LostResponseAdapter,
-    log: &mut StepLog,
+    log: &mut ParcaiDb,
     filament_id: FilamentId,
     token: &str,
 ) -> agent_runtime::Dispatched {
@@ -746,7 +778,7 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
     ));
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
-    let mut log = StepLog::open(&db_path).unwrap();
+    let mut log = ParcaiDb::open(&db_path).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "cred_lost", None, None)
         .unwrap();
@@ -770,7 +802,7 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
     assert_eq!(pending.action_token, token);
 
     drop(log);
-    let log = StepLog::open(&db_path).unwrap();
+    let log = ParcaiDb::open(&db_path).unwrap();
     let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
     assert_eq!(step.status, StepStatus::Failed);
     assert_eq!(step.idempotency_token, token);

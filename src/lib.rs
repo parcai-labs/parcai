@@ -35,8 +35,8 @@ pub use hashing::{
     CanonicalJsonError, FilamentId, StepId,
 };
 pub use step_log::{
-    AttemptKind, DuplicateMatch, FilamentSummary, PolicyOutcome, StepAttemptRecord, StepInsert,
-    StepLog, StepLogError, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
+    AttemptKind, DuplicateMatch, FilamentSummary, ParcaiDb, PolicyOutcome, StepAttemptRecord,
+    StepInsert, StepLogError, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
 };
 pub use unwind::{
     plan_unwind, unwind_filament, PivotPass, UnwindPlan, UnwindReport, UnwindRequest,

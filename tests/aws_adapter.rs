@@ -10,7 +10,7 @@ use agent_runtime::adapters::aws::{
 };
 use agent_runtime::{
     canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, DispatchEnvelope,
-    FilamentId, PolicyOutcome, ProbeOutcome, ResourceAdapter, StepId, StepInsert, StepLog,
+    FilamentId, ParcaiDb, PolicyOutcome, ProbeOutcome, ResourceAdapter, StepId, StepInsert,
     UnwindRequest,
 };
 use serde_json::{json, Value};
@@ -147,7 +147,7 @@ fn settings() -> AwsSettings {
 }
 
 fn commit(
-    log: &mut StepLog,
+    log: &mut ParcaiDb,
     adapter: &AwsAdapter<Scripted>,
     filament_id: FilamentId,
     step: u64,
@@ -194,7 +194,7 @@ fn unwind_deletes_the_dns_record_before_the_instance() {
     // then terminate, and both resources are gone. No AWS account is contacted.
     let dir = std::env::temp_dir().join(format!("aws-adapter-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();
-    let mut log = StepLog::open(dir.join("steps.db")).unwrap();
+    let mut log = ParcaiDb::open(dir.join("steps.db")).unwrap();
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
