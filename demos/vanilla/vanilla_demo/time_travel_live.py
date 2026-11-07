@@ -3,11 +3,12 @@
 Phase 1 (baseline) calls AWS from Python. You rewind with LangGraph. The
 runtime is not called, so the first instance and DNS record stay.
 
-Phase 2 (kernel) sends the same tools through the MCP server. A LangGraph
+Phase 2 (kernel) sends the same tools to a running `parcai spin`. A LangGraph
 rewind still leaves those resources. The operator removes them with
 `parcai unwind`.
 
     python -m vanilla_demo.time_travel_live --phase baseline
+    parcai spin                      # terminal 1, stays in the foreground
     python -m vanilla_demo.time_travel_live --phase kernel
 """
 
@@ -15,15 +16,11 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import uuid
-from pathlib import Path
 
 from langchain_core.runnables import RunnableConfig
 
 from vanilla_demo.time_travel import CloudSnapshot, LocalCloud, _build
-
-REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def start(cloud: LocalCloud):
@@ -215,16 +212,19 @@ class BotoCloud:
 
 
 class McpCloud:
-    """Phase 2 tools. The graph does not ask the runtime to unwind."""
+    """Phase 2 tools, sent to a running `parcai spin`. The graph does not start,
+    stop, or unwind parcai.
 
-    def __init__(self, binary: Path):
-        self.proc = subprocess.Popen(
-            [str(binary)],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            text=True,
-            bufsize=1,
-        )
+    PARCAI_URL defaults to http://127.0.0.1:8080/mcp. PARCAI_FILAMENT, when
+    set, is sent as X-Parcai-Filament; otherwise parcai uses its anonymous
+    filament.
+    """
+
+    def __init__(self, url: str | None = None):
+        import os
+
+        self.url = url or os.environ.get("PARCAI_URL", "http://127.0.0.1:8080/mcp")
+        self.filament = os.environ.get("PARCAI_FILAMENT") or None
         self._next_id = 1
         self._send("initialize", {})
         self.guard = ReplayGuard(None)
@@ -233,21 +233,28 @@ class McpCloud:
         self.last_rewind = ""
 
     def close(self) -> None:
-        if self.proc.poll() is None:
-            self.proc.terminate()
-            self.proc.wait(timeout=5)
+        return None
 
     def _send(self, method: str, params: dict) -> dict:
-        assert self.proc.stdin is not None
-        assert self.proc.stdout is not None
+        import urllib.error
+        import urllib.request
+
         message = {"jsonrpc": "2.0", "id": self._next_id, "method": method, "params": params}
         self._next_id += 1
-        self.proc.stdin.write(json.dumps(message) + "\n")
-        self.proc.stdin.flush()
-        line = self.proc.stdout.readline()
-        if not line:
-            raise RuntimeError("mcp-server closed its output")
-        return json.loads(line)
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        if self.filament:
+            headers["X-Parcai-Filament"] = self.filament
+        request = urllib.request.Request(
+            self.url, data=json.dumps(message).encode(), headers=headers, method="POST"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=300) as response:
+                return json.loads(response.read())
+        except urllib.error.URLError as error:
+            raise RuntimeError(f"parcai is not listening at {self.url}: start `parcai spin`") from error
 
     def _tool(self, name: str, arguments: dict) -> dict:
         reply = self._send("tools/call", {"name": name, "arguments": arguments})
@@ -338,17 +345,14 @@ class _AwsOnFirstCall:
 
 
 class _McpOnFirstCall:
-    """Runtime MCP child, started on the first node so Studio can load first."""
+    """Client of a running `parcai spin`, opened on the first node so Studio can load first."""
 
     def __init__(self) -> None:
         self._inner: McpCloud | None = None
 
     def _client(self) -> McpCloud:
         if self._inner is None:
-            binary = REPO_ROOT / "target" / "debug" / "mcp-server"
-            if not binary.is_file():
-                raise RuntimeError("Build mcp-server first: cargo build --bin mcp-server")
-            self._inner = McpCloud(binary)
+            self._inner = McpCloud()
         return self._inner
 
     def provision(self, instance_type: str) -> tuple[str, str]:
@@ -398,10 +402,10 @@ def main() -> None:
     if args.phase == "baseline":
         cloud = BotoCloud.from_env()
     else:
-        binary = REPO_ROOT / "target" / "debug" / "mcp-server"
-        if not binary.is_file():
-            raise SystemExit("Build mcp-server first: cargo build --bin mcp-server")
-        cloud = McpCloud(binary)
+        try:
+            cloud = McpCloud()
+        except RuntimeError as error:
+            raise SystemExit(str(error)) from error
         kernel = None
     try:
         app, history = start(cloud)

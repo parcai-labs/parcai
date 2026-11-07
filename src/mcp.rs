@@ -1,5 +1,12 @@
-//! Thin MCP host. One process is one filament. A tool name becomes `dispatch`
-//! on the AWS adapter. The result names that filament and step. Arguments do not.
+//! Thin MCP host. A tool name becomes `dispatch` on the AWS adapter. The
+//! result names the filament and step. Arguments never choose the filament.
+//!
+//! Parcai chooses the filament and passes it in `params._meta`:
+//! `parcai/filament_id` is an anonymous filament parcai minted, and
+//! `parcai/filament` is the raw `X-Parcai-Filament` header. A call with
+//! neither uses the filament this process minted at start.
+
+use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 
@@ -12,12 +19,15 @@ use crate::hashing::{
 use crate::step_log::{PolicyOutcome, StepInsert, StepLog};
 use crate::unwind::{unwind_filament, UnwindReport, UnwindRequest};
 
+/// Stored label prefix for header values that are not runtime ids, so a
+/// header label cannot match a filament this host labeled itself.
+const HEADER_LABEL: &str = "header:";
+
 pub struct ToolHost<C: AwsCloud> {
     adapter: AwsAdapter<C>,
     log: StepLog,
     filament_id: FilamentId,
-    next_step: u64,
-    severed: bool,
+    severed: BTreeSet<FilamentId>,
 }
 
 impl<C: AwsCloud> ToolHost<C> {
@@ -29,8 +39,7 @@ impl<C: AwsCloud> ToolHost<C> {
             adapter,
             log,
             filament_id,
-            next_step: 1,
-            severed: false,
+            severed: BTreeSet::new(),
         }
     }
 
@@ -39,9 +48,6 @@ impl<C: AwsCloud> ToolHost<C> {
         let request: Value = serde_json::from_str(line).ok()?;
         let id = request.get("id").cloned();
         id.as_ref()?;
-        if self.severed {
-            return Some(jsonrpc_error(id, -32001, "filament is severed"));
-        }
         let method = request.get("method").and_then(|v| v.as_str()).unwrap_or("");
         let result = match method {
             "initialize" => json!({
@@ -55,7 +61,17 @@ impl<C: AwsCloud> ToolHost<C> {
                     tool(CREATE_DNS, "Upsert a Route 53 record.", json!({"type": "object", "properties": {"name": {"type": "string"}, "type": {"type": "string"}, "value": {"type": "string"}}, "required": ["name", "type", "value"]}))
                 ]
             }),
-            "tools/call" => self.call_tool(request.get("params").unwrap_or(&Value::Null)),
+            "tools/call" => {
+                let params = request.get("params").unwrap_or(&Value::Null);
+                let filament_id = match self.resolve_filament(params.get("_meta")) {
+                    Ok(filament_id) => filament_id,
+                    Err(message) => return Some(jsonrpc_error(id, -32602, &message)),
+                };
+                if self.severed.contains(&filament_id) {
+                    return Some(jsonrpc_error(id, -32001, "filament is severed"));
+                }
+                self.call_tool(filament_id, params)
+            }
             other => {
                 return Some(jsonrpc_error(
                     id,
@@ -67,14 +83,49 @@ impl<C: AwsCloud> ToolHost<C> {
         Some(json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string())
     }
 
-    fn call_tool(&mut self, params: &Value) -> Value {
+    fn resolve_filament(&self, meta: Option<&Value>) -> Result<FilamentId, String> {
+        let field = |key: &str| meta.and_then(|m| m.get(key)).and_then(Value::as_str);
+        if let Some(minted) = field("parcai/filament_id") {
+            let filament_id =
+                FilamentId::parse(minted).map_err(|_| "parcai/filament_id is not a UUID")?;
+            self.log
+                .ensure_filament(filament_id, "mcp", None, Some("anonymous"))
+                .map_err(|error| error.to_string())?;
+            return Ok(filament_id);
+        }
+        let Some(header) = field("parcai/filament") else {
+            return Ok(self.filament_id);
+        };
+        if let Ok(filament_id) = FilamentId::parse(header) {
+            return match self.log.filament_exists(filament_id) {
+                Ok(true) => Ok(filament_id),
+                Ok(false) => Err(format!("unknown filament {header}")),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+        let label = format!("{HEADER_LABEL}{header}");
+        if let Some(filament_id) = self
+            .log
+            .filament_for_label(&label)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(filament_id);
+        }
+        let filament_id = FilamentId::new();
+        self.log
+            .ensure_filament(filament_id, "mcp", None, Some(&label))
+            .map_err(|error| error.to_string())?;
+        Ok(filament_id)
+    }
+
+    fn call_tool(&mut self, filament_id: FilamentId, params: &Value) -> Value {
         let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let arguments = params
             .get("arguments")
             .cloned()
             .unwrap_or_else(|| json!({}));
         let text = match name {
-            PROVISION | CREATE_DNS => match self.dispatch_operation(name, arguments) {
+            PROVISION | CREATE_DNS => match self.dispatch_operation(filament_id, name, arguments) {
                 Ok(output) => output.to_string(),
                 Err(error) => format!("{error:?}"),
             },
@@ -85,15 +136,22 @@ impl<C: AwsCloud> ToolHost<C> {
 
     fn dispatch_operation(
         &mut self,
+        filament_id: FilamentId,
         operation: &str,
         mut payload: Value,
     ) -> Result<Value, crate::adapter::AdapterError> {
-        // The connection owns the filament. A filament_id argument is not a
-        // selector, and it must not change the provider request or the hash.
+        // A filament_id argument is not a selector, and it must not change the
+        // provider request or the hash.
         if let Some(object) = payload.as_object_mut() {
             object.remove("filament_id");
         }
-        let step_id = StepId::new(self.next_step).expect("step");
+        let last = self.log.last_step(filament_id).map_err(|error| {
+            crate::adapter::AdapterError::ProviderMapping {
+                adapter_id: "aws".into(),
+                detail: error.to_string(),
+            }
+        })?;
+        let step_id = StepId::new(last + 1).expect("step");
         let args = canonical_json(&payload.to_string()).map_err(|error| {
             crate::adapter::AdapterError::ProviderMapping {
                 adapter_id: "aws".into(),
@@ -107,7 +165,7 @@ impl<C: AwsCloud> ToolHost<C> {
             args: &args,
             resource_urn: &urn,
         };
-        let token = idempotency_token(self.filament_id, step_id, &target);
+        let token = idempotency_token(filament_id, step_id, &target);
         let hash = action_hash("mcp", &target);
         let dispatched = dispatch(
             &self.adapter,
@@ -116,7 +174,7 @@ impl<C: AwsCloud> ToolHost<C> {
             token.clone(),
             Some((
                 StepInsert {
-                    filament_id: self.filament_id,
+                    filament_id,
                     step_id,
                     credential_id: "mcp",
                     target: &target,
@@ -128,22 +186,22 @@ impl<C: AwsCloud> ToolHost<C> {
                 PolicyOutcome::Allowed,
             )),
         )?;
-        self.next_step += 1;
         let mut output = dispatched.output?;
         if let Some(object) = output.as_object_mut() {
-            object.insert("filament_id".into(), json!(self.filament_id.to_string()));
+            object.insert("filament_id".into(), json!(filament_id.to_string()));
             object.insert("step".into(), json!(step_id.get()));
         }
         Ok(output)
     }
 
+    /// The filament this process minted at start, used when parcai names none.
     pub fn filament_id(&self) -> FilamentId {
         self.filament_id
     }
 
-    /// Refuse later harness requests. Resources stay where they are.
-    pub fn sever(&mut self) {
-        self.severed = true;
+    /// Refuse later harness requests on this filament. Resources stay where they are.
+    pub fn sever(&mut self, filament_id: FilamentId) {
+        self.severed.insert(filament_id);
     }
 
     /// Operator unwind. The CLI reaches this through the socket.
@@ -153,6 +211,11 @@ impl<C: AwsCloud> ToolHost<C> {
         request: UnwindRequest,
     ) -> Result<UnwindReport, crate::adapter::AdapterError> {
         unwind_filament(&self.adapter, &mut self.log, filament_id, request)
+    }
+
+    /// Whether the step log has this filament.
+    pub fn knows(&self, filament_id: FilamentId) -> bool {
+        self.log.filament_exists(filament_id).unwrap_or(false)
     }
 }
 

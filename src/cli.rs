@@ -8,6 +8,12 @@ use crate::unwind::PivotPass;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     Filaments,
+    /// Listen for the harness on 127.0.0.1. `None` means `PARCAI_PORT`, then 8080.
+    Spin {
+        port: Option<u16>,
+    },
+    /// Ask the running `parcai spin` to finish in-flight calls and exit.
+    Stop,
     Trace {
         filament_id: String,
     },
@@ -28,13 +34,37 @@ pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
     let mut args = args.iter().map(String::as_str).peekable();
     let command = args
         .next()
-        .ok_or("usage: parcai fila | trace | unwind | sever")?;
+        .ok_or("usage: parcai spin | stop | fila | trace | unwind | sever")?;
     match command {
         "fila" => {
             if args.next().is_some() {
                 return Err("parcai fila takes no arguments".into());
             }
             Ok(CliCommand::Filaments)
+        }
+        "spin" => {
+            let mut port = None;
+            while let Some(token) = args.next() {
+                if token != "--port" && token != "-p" {
+                    return Err(format!("unknown argument {token}"));
+                }
+                if port.is_some() {
+                    return Err("pass --port once".into());
+                }
+                let value = args.next().ok_or("usage: parcai spin [--port N]")?;
+                port = Some(
+                    value
+                        .parse::<u16>()
+                        .map_err(|_| format!("port must be a number, got {value}"))?,
+                );
+            }
+            Ok(CliCommand::Spin { port })
+        }
+        "stop" => {
+            if args.next().is_some() {
+                return Err("parcai stop takes no arguments".into());
+            }
+            Ok(CliCommand::Stop)
         }
         "trace" => {
             let filament_id = args
@@ -138,6 +168,31 @@ mod tests {
         assert!(parse_cli(&args("unwind run-1 0"))
             .unwrap_err()
             .contains("start at 1"));
+    }
+
+    #[test]
+    fn spin_takes_an_optional_port_and_stop_takes_nothing() {
+        // `parcai spin` runs in the foreground and listens; `parcai stop` ends
+        // it. Setup: the command and flag spellings the owner chose. Success:
+        // --port and -p set the port, no flag leaves it to PARCAI_PORT, and the
+        // old names `serve`, `up`, and `down` are gone.
+        assert_eq!(
+            parse_cli(&args("spin --port 9000")),
+            Ok(CliCommand::Spin { port: Some(9000) })
+        );
+        assert_eq!(
+            parse_cli(&args("spin -p 8081")),
+            Ok(CliCommand::Spin { port: Some(8081) })
+        );
+        assert_eq!(
+            parse_cli(&args("spin")),
+            Ok(CliCommand::Spin { port: None })
+        );
+        assert!(parse_cli(&args("spin --port nine")).is_err());
+        assert_eq!(parse_cli(&args("stop")), Ok(CliCommand::Stop));
+        for old in ["serve", "up", "down"] {
+            assert!(parse_cli(&args(old)).is_err());
+        }
     }
 
     #[test]

@@ -42,6 +42,8 @@ fn main() {
             stdout.flush().expect("stdout");
         }
     }
+    // Parcai closed stdin. An unwind on the socket holds this lock until it finishes.
+    drop(runtime.host.lock());
 }
 
 struct Runtime<C: AwsCloud> {
@@ -73,10 +75,10 @@ impl<C: AwsCloud + Send + 'static> Runtime<C> {
             }
             ControlCommand::Sever { filament_id } => {
                 let mut host = self.host.lock().expect("host");
-                if host.filament_id() != filament_id {
-                    return encode_error("filament_id is not this server");
+                if !host.knows(filament_id) {
+                    return encode_error("filament_id is not in this step log");
                 }
-                host.sever();
+                host.sever(filament_id);
                 encode_severed()
             }
         }

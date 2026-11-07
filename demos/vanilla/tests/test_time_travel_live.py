@@ -1,6 +1,8 @@
 """The human rewind is a checkpoint you pick. Baseline does not call the runtime."""
 
 import json
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 from vanilla_demo.time_travel import LocalCloud, _build
@@ -51,6 +53,49 @@ def test_studio_replay_does_not_ask_the_runtime_to_rewind(monkeypatch):
     assert calls[1][1]["value"] == "10.0.0.5"
     assert all(name != "system_rewind_step" for name, _arguments in calls)
     assert calls[2][0] == "provision_aws_ec2"
+
+
+def test_mcp_cloud_posts_to_a_running_parcai_and_does_not_own_it(monkeypatch):
+    # The harness is an MCP client of `parcai spin`; it does not start or stop
+    # parcai (owner 2026-11-06). Setup: a local stand-in for parcai's /mcp
+    # endpoint and PARCAI_FILAMENT set. Success: every message is a POST to
+    # /mcp with X-Parcai-Filament, and close() leaves the endpoint running.
+    seen = []
+
+    class Endpoint(BaseHTTPRequestHandler):
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            seen.append((self.path, self.headers.get("X-Parcai-Filament"), body["method"]))
+            result = {}
+            if body["method"] == "tools/call":
+                text = json.dumps({"id": "i-1", "private_ip": "10.0.0.9"})
+                result = {"content": [{"type": "text", "text": text}]}
+            payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *args):
+            return None
+
+    server = HTTPServer(("127.0.0.1", 0), Endpoint)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        monkeypatch.setenv("PARCAI_URL", f"http://127.0.0.1:{server.server_port}/mcp")
+        monkeypatch.setenv("PARCAI_FILAMENT", "deploy-1")
+        cloud = McpCloud()
+        assert cloud.provision("t3.micro") == ("i-1", "10.0.0.9")
+        cloud.close()
+        assert thread.is_alive()
+        assert seen == [
+            ("/mcp", "deploy-1", "initialize"),
+            ("/mcp", "deploy-1", "tools/call"),
+        ]
+    finally:
+        server.shutdown()
 
 
 def test_langgraph_json_loads_a_graph_that_pauses_before_slack():

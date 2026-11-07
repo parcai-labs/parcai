@@ -612,6 +612,42 @@ impl StepLog {
         Ok(())
     }
 
+    /// Whether the runtime has issued this filament.
+    pub fn filament_exists(&self, filament_id: FilamentId) -> Result<bool, StepLogError> {
+        let found: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM filaments WHERE filament_id = ?1",
+                params![filament_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(found.is_some())
+    }
+
+    /// The oldest filament stored with this label, if any.
+    pub fn filament_for_label(&self, label: &str) -> Result<Option<FilamentId>, StepLogError> {
+        let found: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT filament_id FROM filaments WHERE agent_id_label = ?1 ORDER BY created_at, rowid LIMIT 1",
+                params![label],
+                |row| row.get(0),
+            )
+            .optional()?;
+        found.map(|id| parse_filament_id(&id)).transpose()
+    }
+
+    /// Highest step id recorded for this filament, or 0 before its first step.
+    pub fn last_step(&self, filament_id: FilamentId) -> Result<u64, StepLogError> {
+        let last: Option<i64> = self.conn.query_row(
+            "SELECT MAX(step_id) FROM steps WHERE filament_id = ?1",
+            params![filament_id.to_string()],
+            |row| row.get(0),
+        )?;
+        Ok(last.unwrap_or(0) as u64)
+    }
+
     /// Check for committed or in-flight actions matching `action_hash` for this caller within `window`.
     pub fn check_duplicate(
         &self,

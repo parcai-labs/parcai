@@ -2,12 +2,18 @@
 //! Listing filaments and dumping a trace read the step log directly.
 
 use std::env;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use agent_runtime::cli::{parse_cli, sever_preview};
 use agent_runtime::control::{ask, ControlCommand};
 use agent_runtime::hashing::FilamentId;
+use agent_runtime::proxy::spin_socket_path;
 use agent_runtime::{confirmed, plan_unwind, CliCommand, StepLog};
 
 fn main() -> ExitCode {
@@ -25,6 +31,8 @@ fn main() -> ExitCode {
     };
     let database = std::path::PathBuf::from(database);
     match command {
+        CliCommand::Spin { port } => run_spin(&database, port),
+        CliCommand::Stop => print_stop(&database),
         CliCommand::Filaments => print_filaments(&database),
         CliCommand::Trace { filament_id } => print_trace(&database, &filament_id),
         CliCommand::Unwind {
@@ -83,9 +91,98 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             println!();
+            // Latch the proxy first so a headerless call cannot rotate past the sever.
+            if let Ok(reply) = ask_spin(&database, &format!("sever {filament_id}")) {
+                println!("{reply}");
+            }
             print_reply(&database, &ControlCommand::Sever { filament_id })
         }
     }
+}
+
+fn run_spin(database: &std::path::Path, port: Option<u16>) -> ExitCode {
+    let port = match port {
+        Some(port) => port,
+        None => match env::var("PARCAI_PORT") {
+            Ok(value) => match value.parse() {
+                Ok(port) => port,
+                Err(_) => {
+                    eprintln!("PARCAI_PORT must be a number, got {value}");
+                    return ExitCode::from(2);
+                }
+            },
+            Err(_) => 8080,
+        },
+    };
+    let idle = match env::var("PARCAI_IDLE_SECS") {
+        Ok(value) => match value.parse() {
+            Ok(seconds) => Duration::from_secs(seconds),
+            Err(_) => {
+                eprintln!("PARCAI_IDLE_SECS must be a number, got {value}");
+                return ExitCode::from(2);
+            }
+        },
+        Err(_) => Duration::from_secs(60),
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    let socket = spin_socket_path(database);
+
+    let interrupted = Arc::clone(&stop);
+    thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            if tokio::signal::ctrl_c().await.is_err() {
+                return;
+            }
+            interrupted.store(true, Ordering::SeqCst);
+            eprintln!("parcai: stopping after calls in flight (Ctrl-C again to quit now)");
+            let _ = tokio::signal::ctrl_c().await;
+            std::process::exit(130);
+        });
+    });
+
+    let result = agent_runtime::proxy::spin(port, idle, stop, socket.clone());
+    let _ = std::fs::remove_file(&socket);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn print_stop(database: &std::path::Path) -> ExitCode {
+    match ask_spin(database, "stop") {
+        Ok(reply) => {
+            println!("{reply}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Send one line to the running `parcai spin` and return its reply line.
+fn ask_spin(database: &std::path::Path, line: &str) -> Result<String, String> {
+    let path = spin_socket_path(database);
+    let mut stream = UnixStream::connect(&path).map_err(|_| {
+        format!(
+            "parcai spin is not running for this step log ({})",
+            path.display()
+        )
+    })?;
+    writeln!(stream, "{line}").map_err(|_| "parcai spin closed the socket".to_string())?;
+    let mut reply = String::new();
+    let _ = BufReader::new(stream).read_line(&mut reply);
+    Ok(reply.trim().to_string())
 }
 
 fn print_filaments(database: &std::path::Path) -> ExitCode {

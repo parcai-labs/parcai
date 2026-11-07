@@ -11,6 +11,7 @@ pub mod control;
 pub mod dispatch;
 pub mod hashing;
 pub mod mcp;
+pub mod proxy;
 pub mod step_log;
 pub mod unwind;
 

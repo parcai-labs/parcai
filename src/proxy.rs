@@ -1,0 +1,677 @@
+//! Parcai is the only MCP server the harness can see.
+//!
+//! `parcai spin` listens on 127.0.0.1 and the harness POSTs JSON-RPC to `/mcp`.
+//! The harness does not start parcai, so a harness crash leaves parcai, the
+//! filaments, and the adapters running. A tool call is forwarded to the
+//! downstream MCP server that listed the tool. That server is the resource
+//! adapter. It calls the provider.
+//!
+//! `X-Parcai-Filament` names the filament. Without it, calls use the anonymous
+//! filament, which assumes one agent calling tools one after another.
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::hashing::FilamentId;
+
+/// Where a harness request goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Route {
+    /// Parcai answers. The downstream servers are not contacted.
+    Reply(String),
+    /// The original request line is sent to this downstream server.
+    Forward { downstream: usize, message: String },
+}
+
+/// Tool names learned from downstream `tools/list` results.
+#[derive(Debug, Default)]
+pub struct Proxy {
+    owners: BTreeMap<String, usize>,
+    tools: Vec<Value>,
+}
+
+impl Proxy {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Remember tools from one downstream server. The first server to list a
+    /// name keeps it.
+    pub fn learn(&mut self, downstream: usize, tools: &[Value]) {
+        for tool in tools {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if self.owners.contains_key(name) {
+                continue;
+            }
+            self.owners.insert(name.to_string(), downstream);
+            self.tools.push(tool.clone());
+        }
+    }
+
+    /// Decide a single JSON-RPC line from the harness.
+    pub fn handle(&self, line: &str) -> Result<Route, String> {
+        let request: Value = serde_json::from_str(line).map_err(|error| error.to_string())?;
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        match method {
+            "initialize" => Ok(Route::Reply(reply(
+                &id,
+                json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "parcai", "version": "0.1.0"}
+                }),
+            ))),
+            "tools/list" => Ok(Route::Reply(reply(&id, json!({"tools": self.tools})))),
+            "tools/call" => {
+                let name = request
+                    .pointer("/params/name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match self.owners.get(name) {
+                    Some(downstream) => Ok(Route::Forward {
+                        downstream: *downstream,
+                        message: line.trim().to_string(),
+                    }),
+                    None => Ok(Route::Reply(error_reply(
+                        &id,
+                        -32602,
+                        &format!("unknown tool {name}"),
+                    ))),
+                }
+            }
+            other => Ok(Route::Reply(error_reply(
+                &id,
+                -32601,
+                &format!("unknown method {other}"),
+            ))),
+        }
+    }
+}
+
+/// JSON-RPC code for two un-scoped agents overlapping on the anonymous filament.
+pub const CONFLICT_CODE: i32 = -32000;
+
+/// Which filament a request belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// No `X-Parcai-Filament` header. `minted` is true for the first call on
+    /// a new anonymous filament.
+    Anonymous {
+        filament_id: FilamentId,
+        minted: bool,
+    },
+    /// The raw header value. The adapter process resolves it against the step log.
+    Header(String),
+}
+
+/// An un-scoped `initialize` arrived while an anonymous call was running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Conflict;
+
+/// The overlapping-initialize error. `id` is the initialize request's own id.
+pub fn conflict_reply(id: &Value) -> String {
+    error_reply(
+        id,
+        CONFLICT_CODE,
+        "Parcai Conflict: Concurrent execution detected on the anonymous filament. Set 'X-Parcai-Filament' or pass a session identifier to isolate concurrent agent trajectories.",
+    )
+}
+
+/// JSON-RPC code for a call on a severed filament. Matches the adapter's refusal.
+pub const SEVERED_CODE: i32 = -32001;
+
+/// Reply to every headerless request once the anonymous filament is severed.
+pub const ANONYMOUS_SEVERED_MESSAGE: &str = "Parcai Error: Anonymous filament was severed by an operator.\nRestart the proxy ('parcai stop && parcai spin') or pass 'X-Parcai-Filament: <id>' to execute.";
+
+/// Anonymous mode assumes one agent calling one tool after another. The
+/// anonymous filament rotates on `initialize` and after `idle` with no call
+/// in flight. The idle clock starts when a call finishes.
+///
+/// Severing the active anonymous filament latches until the process exits:
+/// nothing rotates it, so a headerless loop cannot wait or re-initialize its
+/// way onto a fresh filament.
+#[derive(Debug)]
+pub struct FilamentRouter {
+    idle: Duration,
+    anonymous: Option<Anonymous>,
+    anonymous_ingress_severed: bool,
+}
+
+#[derive(Debug)]
+struct Anonymous {
+    filament_id: FilamentId,
+    in_flight: usize,
+    last_finished: Instant,
+}
+
+impl FilamentRouter {
+    pub fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            anonymous: None,
+            anonymous_ingress_severed: false,
+        }
+    }
+
+    /// An `initialize` from an un-scoped client starts a new anonymous
+    /// filament, unless a call on the current one is still running.
+    pub fn initialize(&mut self, header: Option<&str>) -> Result<(), Conflict> {
+        if header.is_some() {
+            return Ok(());
+        }
+        if self.anonymous_ingress_severed {
+            return Ok(());
+        }
+        if self.anonymous.as_ref().is_some_and(|a| a.in_flight > 0) {
+            return Err(Conflict);
+        }
+        self.anonymous = None;
+        Ok(())
+    }
+
+    pub fn begin(&mut self, header: Option<&str>, now: Instant) -> Scope {
+        if let Some(value) = header {
+            return Scope::Header(value.to_string());
+        }
+        let stale = match &self.anonymous {
+            None => true,
+            Some(_) if self.anonymous_ingress_severed => false,
+            Some(a) => a.in_flight == 0 && now.duration_since(a.last_finished) >= self.idle,
+        };
+        if stale {
+            self.anonymous = Some(Anonymous {
+                filament_id: FilamentId::new(),
+                in_flight: 0,
+                last_finished: now,
+            });
+        }
+        let current = self.anonymous.as_mut().expect("anonymous filament");
+        current.in_flight += 1;
+        Scope::Anonymous {
+            filament_id: current.filament_id,
+            minted: stale,
+        }
+    }
+
+    /// Latch if `filament_id` is the active anonymous filament. Returns whether it latched.
+    pub fn sever(&mut self, filament_id: FilamentId) -> bool {
+        let active = self
+            .anonymous
+            .as_ref()
+            .is_some_and(|a| a.filament_id == filament_id);
+        if active {
+            self.anonymous_ingress_severed = true;
+        }
+        active
+    }
+
+    /// The severed anonymous filament, for a request without a header.
+    pub fn severed(&self, header: Option<&str>) -> Option<FilamentId> {
+        if header.is_some() || !self.anonymous_ingress_severed {
+            return None;
+        }
+        self.anonymous.as_ref().map(|a| a.filament_id)
+    }
+
+    pub fn finish(&mut self, scope: &Scope, now: Instant) {
+        let Scope::Anonymous { filament_id, .. } = scope else {
+            return;
+        };
+        if let Some(current) = self.anonymous.as_mut() {
+            if current.filament_id == *filament_id && current.in_flight > 0 {
+                current.in_flight -= 1;
+                current.last_finished = now;
+            }
+        }
+    }
+}
+
+fn reply(id: &Value, result: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string()
+}
+
+fn error_reply(id: &Value, code: i32, message: &str) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
+}
+
+/// Commands for the downstream adapter servers.
+///
+/// `PARCAI_DOWNSTREAMS` is one or more commands separated by `;;`.
+/// When it is unset, parcai starts `mcp-server` beside its own binary.
+pub fn downstream_commands() -> Vec<Vec<String>> {
+    let raw = std::env::var("PARCAI_DOWNSTREAMS").unwrap_or_default();
+    let commands: Vec<Vec<String>> = raw
+        .split(";;")
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .map(|command| {
+            command
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|argv| !argv.is_empty())
+        .collect();
+    if !commands.is_empty() {
+        return commands;
+    }
+    let sibling = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|dir| dir.join("mcp-server")))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "mcp-server".to_string());
+    vec![vec![sibling]]
+}
+
+struct Downstream {
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<std::process::ChildStdout>,
+    child: Child,
+}
+
+impl Downstream {
+    fn spawn(argv: &[String]) -> Result<Self, String> {
+        let mut command = Command::new(&argv[0]);
+        command
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit());
+        // Ctrl-C on `parcai spin` must not reach the adapter mid-call.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command
+            .spawn()
+            .map_err(|error| format!("downstream {}: {error}", argv[0]))?;
+        let stdin = child.stdin.take().ok_or("downstream stdin")?;
+        let stdout = child.stdout.take().ok_or("downstream stdout")?;
+        Ok(Self {
+            stdin: Some(stdin),
+            stdout: BufReader::new(stdout),
+            child,
+        })
+    }
+
+    fn exchange(&mut self, line: &str) -> Result<String, String> {
+        let stdin = self.stdin.as_mut().ok_or("downstream is closed")?;
+        writeln!(stdin, "{line}").map_err(|error| error.to_string())?;
+        stdin.flush().map_err(|error| error.to_string())?;
+        let mut response = String::new();
+        self.stdout
+            .read_line(&mut response)
+            .map_err(|error| error.to_string())?;
+        if response.is_empty() {
+            return Err("downstream closed its output".into());
+        }
+        Ok(response.trim().to_string())
+    }
+}
+
+impl Drop for Downstream {
+    /// Closing stdin lets the adapter finish an unwind it is running, then exit.
+    fn drop(&mut self) {
+        drop(self.stdin.take());
+        let _ = self.child.wait();
+    }
+}
+
+/// Start the downstream adapters and learn which tools each one lists.
+pub fn start_downstreams() -> Result<(Proxy, Forward), String> {
+    let commands = downstream_commands();
+    let mut downstreams = Vec::with_capacity(commands.len());
+    let mut proxy = Proxy::new();
+    for (index, argv) in commands.iter().enumerate() {
+        let mut downstream = Downstream::spawn(argv)?;
+        downstream.exchange(
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+        )?;
+        let listed = downstream
+            .exchange(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())?;
+        let listed: Value = serde_json::from_str(&listed).map_err(|error| error.to_string())?;
+        let tools = listed
+            .pointer("/result/tools")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        proxy.learn(index, &tools);
+        downstreams.push(downstream);
+    }
+    Ok((
+        proxy,
+        Box::new(move |index, line| downstreams[index].exchange(line)),
+    ))
+}
+
+/// Sends one JSON-RPC line to downstream `index` and returns its reply line.
+pub type Forward = Box<dyn FnMut(usize, &str) -> Result<String, String> + Send>;
+
+/// What `parcai spin` does with one POSTed JSON-RPC message.
+pub struct Gateway {
+    proxy: Proxy,
+    router: Mutex<FilamentRouter>,
+    forward: Mutex<Option<Forward>>,
+    in_flight: AtomicUsize,
+}
+
+impl Gateway {
+    pub fn new(proxy: Proxy, idle: Duration, forward: Forward) -> Self {
+        Self {
+            proxy,
+            router: Mutex::new(FilamentRouter::new(idle)),
+            forward: Mutex::new(Some(forward)),
+            in_flight: AtomicUsize::new(0),
+        }
+    }
+
+    /// `header` is the `X-Parcai-Filament` value. `None` means 202 with no body.
+    pub fn handle(&self, body: &str, header: Option<&str>) -> Option<String> {
+        let request: Value = match serde_json::from_str(body) {
+            Ok(request) => request,
+            Err(error) => return Some(error_reply(&Value::Null, -32700, &error.to_string())),
+        };
+        let id = request.get("id").cloned()?;
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        {
+            let mut router = self.router.lock().expect("router");
+            if router.severed(header).is_some() {
+                return Some(error_reply(&id, SEVERED_CODE, ANONYMOUS_SEVERED_MESSAGE));
+            }
+            if method == "initialize" && router.initialize(header).is_err() {
+                return Some(conflict_reply(&id));
+            }
+        }
+        match self.proxy.handle(body) {
+            Err(error) => Some(error_reply(&id, -32700, &error)),
+            Ok(Route::Reply(reply)) => Some(reply),
+            Ok(Route::Forward {
+                downstream,
+                message,
+            }) => {
+                let scope = self
+                    .router
+                    .lock()
+                    .expect("router")
+                    .begin(header, Instant::now());
+                if let Scope::Anonymous {
+                    filament_id,
+                    minted: true,
+                } = &scope
+                {
+                    eprintln!("parcai: anonymous filament {filament_id}");
+                }
+                let message = with_scope(&message, &scope);
+                let result = match self.forward.lock().expect("forward").as_mut() {
+                    Some(forward) => forward(downstream, &message),
+                    None => Err("parcai is stopping".into()),
+                };
+                self.router
+                    .lock()
+                    .expect("router")
+                    .finish(&scope, Instant::now());
+                Some(result.unwrap_or_else(|error| error_reply(&id, -32603, &error)))
+            }
+        }
+    }
+
+    /// Latch headerless ingress if `filament_id` is the active anonymous filament.
+    pub fn sever(&self, filament_id: FilamentId) -> bool {
+        self.router.lock().expect("router").sever(filament_id)
+    }
+
+    /// Close the downstream adapters. Waits for each to exit.
+    pub fn close(&self) {
+        drop(self.forward.lock().expect("forward").take());
+    }
+}
+
+/// Put parcai's filament choice in `params._meta`. A client cannot set these keys.
+fn with_scope(message: &str, scope: &Scope) -> String {
+    let Ok(mut request) = serde_json::from_str::<Value>(message) else {
+        return message.to_string();
+    };
+    let Some(params) = request.get_mut("params").and_then(Value::as_object_mut) else {
+        return message.to_string();
+    };
+    let meta = params.entry("_meta").or_insert_with(|| json!({}));
+    if !meta.is_object() {
+        *meta = json!({});
+    }
+    let meta = meta.as_object_mut().expect("object");
+    meta.retain(|key, _| !key.starts_with("parcai/"));
+    match scope {
+        Scope::Anonymous { filament_id, .. } => {
+            meta.insert("parcai/filament_id".into(), json!(filament_id.to_string()));
+        }
+        Scope::Header(value) => {
+            meta.insert("parcai/filament".into(), json!(value));
+        }
+    }
+    request.to_string()
+}
+
+/// One line on the `parcai spin` control socket: `stop` or `sever <filament_id>`.
+pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String {
+    let mut words = line.split_whitespace();
+    match (words.next(), words.next(), words.next()) {
+        (Some("stop"), None, None) => {
+            stop.store(true, Ordering::SeqCst);
+            eprintln!("parcai: stopping after calls in flight");
+            json!({"ok": true, "stopping": true}).to_string()
+        }
+        (Some("sever"), Some(id), None) => match FilamentId::parse(id) {
+            Ok(filament_id) => {
+                let latched = gateway.sever(filament_id);
+                if latched {
+                    eprintln!("parcai: anonymous filament {filament_id} severed; headerless requests are refused until restart");
+                }
+                json!({"ok": true, "anonymous_ingress_severed": latched}).to_string()
+            }
+            Err(_) => json!({"ok": false, "error": "filament_id is not a runtime id"}).to_string(),
+        },
+        _ => json!({"ok": false, "error": format!("unknown command {}", line.trim())}).to_string(),
+    }
+}
+
+/// Socket beside the step log where `parcai stop` reaches `parcai spin`.
+pub fn spin_socket_path(database: &std::path::Path) -> std::path::PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("parcai-spin.sock")
+}
+
+/// `parcai spin`: bind 127.0.0.1, start the adapters, answer `stop` and
+/// `sever` on `socket`, serve until `stop`, then close the adapters after the
+/// last call in flight.
+pub fn spin(
+    port: u16,
+    idle: Duration,
+    stop: Arc<AtomicBool>,
+    socket: std::path::PathBuf,
+) -> Result<(), String> {
+    let listener = TcpListener::bind(("127.0.0.1", port))
+        .map_err(|error| format!("127.0.0.1:{port}: {error}"))?;
+    let address = listener.local_addr().map_err(|error| error.to_string())?;
+    let (proxy, forward) = start_downstreams()?;
+    let gateway = Arc::new(Gateway::new(proxy, idle, forward));
+    let control = Arc::clone(&gateway);
+    let stopper = Arc::clone(&stop);
+    crate::control::listen_in_background(socket, move |line| {
+        spin_control(&line, &control, &stopper)
+    });
+    eprintln!("parcai: listening on http://{address}/mcp");
+    serve_http(listener, Arc::clone(&gateway), stop);
+    gateway.close();
+    Ok(())
+}
+
+/// Serve Streamable HTTP on `listener` until `stop` is set and no call is in flight.
+pub fn serve_http(listener: TcpListener, gateway: Arc<Gateway>, stop: Arc<AtomicBool>) {
+    listener
+        .set_nonblocking(true)
+        .expect("nonblocking listener");
+    while !stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let gateway = Arc::clone(&gateway);
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || connection(stream, &gateway, &stop));
+            }
+            Err(_) => thread::sleep(Duration::from_millis(25)),
+        }
+    }
+    while gateway.in_flight.load(Ordering::SeqCst) > 0 {
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+fn read_request(reader: &mut BufReader<TcpStream>) -> Option<HttpRequest> {
+    let mut line = String::new();
+    if reader.read_line(&mut line).ok()? == 0 {
+        return None;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next()?.to_string();
+    let path = parts.next()?.to_string();
+    let mut headers = BTreeMap::new();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).ok()? == 0 {
+            return None;
+        }
+        let header = header.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).ok()?;
+    Some(HttpRequest {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    })
+}
+
+fn connection(stream: TcpStream, gateway: &Gateway, stop: &AtomicBool) {
+    let _ = stream.set_nonblocking(false);
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+    while let Some(request) = read_request(&mut reader) {
+        gateway.in_flight.fetch_add(1, Ordering::SeqCst);
+        let close = stop.load(Ordering::SeqCst)
+            || request
+                .headers
+                .get("connection")
+                .is_some_and(|value| value.eq_ignore_ascii_case("close"));
+        let (status, body) = respond(&request, gateway, stop);
+        let written = write_response(&mut writer, status, &body, close);
+        gateway.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if close || written.is_err() {
+            return;
+        }
+    }
+}
+
+fn respond(request: &HttpRequest, gateway: &Gateway, stop: &AtomicBool) -> (u16, String) {
+    if request.path.split('?').next() != Some("/mcp") {
+        return (404, String::new());
+    }
+    if let Some(origin) = request.headers.get("origin") {
+        if !local_origin(origin) {
+            return (403, String::new());
+        }
+    }
+    if request.method != "POST" {
+        return (405, String::new());
+    }
+    if stop.load(Ordering::SeqCst) {
+        return (503, String::new());
+    }
+    let header = request
+        .headers
+        .get("x-parcai-filament")
+        .map(String::as_str)
+        .filter(|value| !value.is_empty());
+    match gateway.handle(&request.body, header) {
+        Some(body) => (200, body),
+        None => (202, String::new()),
+    }
+}
+
+/// DNS-rebinding guard: a browser page on another host cannot reach parcai.
+fn local_origin(origin: &str) -> bool {
+    let host = origin
+        .split("://")
+        .nth(1)
+        .unwrap_or(origin)
+        .split('/')
+        .next()
+        .unwrap_or("");
+    let host = match host.rsplit_once(':') {
+        Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
+        _ => host,
+    };
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+}
+
+fn write_response(
+    writer: &mut TcpStream,
+    status: u16,
+    body: &str,
+    close: bool,
+) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        _ => "Service Unavailable",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if !body.is_empty() {
+        head.push_str("Content-Type: application/json\r\n");
+    }
+    if status == 405 {
+        head.push_str("Allow: POST\r\n");
+    }
+    if close {
+        head.push_str("Connection: close\r\n");
+    }
+    head.push_str("\r\n");
+    writer.write_all(head.as_bytes())?;
+    writer.write_all(body.as_bytes())?;
+    writer.flush()
+}

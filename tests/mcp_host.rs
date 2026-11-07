@@ -149,7 +149,7 @@ fn sever_refuses_later_tool_calls_and_leaves_resources() {
         r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"provision_aws_ec2","arguments":{"instance_type":"t3.micro"}}}"#,
     )
     .unwrap();
-    host.sever();
+    host.sever(host.filament_id());
     let refused = host
         .handle(
             r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"provision_aws_ec2","arguments":{"instance_type":"t3.large"}}}"#,
@@ -158,6 +158,108 @@ fn sever_refuses_later_tool_calls_and_leaves_resources() {
     assert!(refused.contains("severed"));
     assert_eq!(scripted.state.instances.borrow().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn parcai_chooses_the_filament_and_steps_count_per_filament() {
+    // Parcai picks the filament per request and passes it in `_meta` (owner
+    // 2026-11-06). A label such as a LangGraph thread_id maps to a
+    // runtime-minted UUIDv7 and never becomes the id. Setup: two anonymous
+    // calls, two calls labeled "deploy-1", one call naming that filament's id,
+    // one call naming an id the runtime never issued, then sever the anonymous
+    // filament. Success: each filament counts steps from 1, the label resolves
+    // to the same runtime id both times, an unknown id is refused, and sever
+    // refuses only the filament it names.
+    let dir = std::env::temp_dir().join(format!("mcp-scope-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("steps.db");
+    let scripted = Scripted {
+        state: Rc::new(State::default()),
+    };
+    let mut host = ToolHost::new(
+        AwsAdapter::new(
+            AwsSettings {
+                region: "us-east-1".into(),
+                image_id: "ami-test".into(),
+                hosted_zone_id: "ZTEST".into(),
+                subnet_id: None,
+            },
+            scripted.clone(),
+        ),
+        StepLog::open(&db).unwrap(),
+    );
+    let anonymous = uuid::Uuid::now_v7().to_string();
+    let anon_meta = serde_json::json!({"parcai/filament_id": anonymous});
+    let label_meta = serde_json::json!({"parcai/filament": "deploy-1"});
+
+    let a1 = scoped_provision(&mut host, "t3.micro", &anon_meta);
+    let a2 = scoped_provision(&mut host, "t3.small", &anon_meta);
+    assert_eq!(a1["filament_id"], anonymous.as_str());
+    assert_eq!(
+        (a1["step"].clone(), a2["step"].clone()),
+        (1.into(), 2.into())
+    );
+
+    let l1 = scoped_provision(&mut host, "t3.micro", &label_meta);
+    let l2 = scoped_provision(&mut host, "t3.micro", &label_meta);
+    let labeled = l1["filament_id"].as_str().unwrap().to_string();
+    assert_ne!(labeled, "deploy-1");
+    assert_eq!(l2["filament_id"], labeled.as_str());
+    assert_eq!(
+        (l1["step"].clone(), l2["step"].clone()),
+        (1.into(), 2.into())
+    );
+
+    let by_id = scoped_provision(
+        &mut host,
+        "t3.micro",
+        &serde_json::json!({"parcai/filament": labeled}),
+    );
+    assert_eq!(by_id["step"], 3);
+
+    let unknown = scoped_call(
+        &mut host,
+        "t3.micro",
+        &serde_json::json!({"parcai/filament": uuid::Uuid::now_v7().to_string()}),
+    );
+    assert!(unknown.contains("unknown filament"));
+
+    host.sever(agent_runtime::hashing::FilamentId::parse(&anonymous).unwrap());
+    assert!(scoped_call(&mut host, "t3.large", &anon_meta).contains("severed"));
+    assert_eq!(
+        scoped_provision(&mut host, "t3.large", &label_meta)["step"],
+        4
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn scoped_call(
+    host: &mut ToolHost<Scripted>,
+    instance_type: &str,
+    meta: &serde_json::Value,
+) -> String {
+    host.handle(
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "provision_aws_ec2",
+                "arguments": {"instance_type": instance_type},
+                "_meta": meta
+            }
+        })
+        .to_string(),
+    )
+    .unwrap()
+}
+
+fn scoped_provision(
+    host: &mut ToolHost<Scripted>,
+    instance_type: &str,
+    meta: &serde_json::Value,
+) -> serde_json::Value {
+    tool_json(&scoped_call(host, instance_type, meta))
 }
 
 fn tool_json(response: &str) -> serde_json::Value {
