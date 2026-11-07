@@ -8,8 +8,8 @@ use crate::adapter::{
     VerifiedEnvelope,
 };
 use crate::compensation::{resolve_compensation, CompensationLog, IrreversibleCompensation};
+use crate::db::{AttemptKind, StepInsert, StepSink};
 use crate::hashing::{FilamentId, StepId};
-use crate::step_log::{AttemptKind, StepInsert, StepSink};
 
 /// First send, plus one ghost retry after a probe reports the action absent.
 /// Repeated transport storms (for example HTTP 429) are a later benchmark case.
@@ -77,7 +77,7 @@ pub fn dispatch<A, L>(
     log: &mut L,
     envelope: DispatchEnvelope,
     idempotency_token: impl Into<String>,
-    step: Option<(StepInsert<'_>, crate::step_log::PolicyOutcome)>,
+    step: Option<(StepInsert<'_>, crate::db::PolicyOutcome)>,
 ) -> Result<Dispatched, AdapterError>
 where
     A: ResourceAdapter + ?Sized,

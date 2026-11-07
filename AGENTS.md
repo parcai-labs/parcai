@@ -77,7 +77,7 @@ For that one outer scenario, drive production code with the smallest red-green:
 
 Repeat until the Track 1 story is covered on both sides (vanilla still fails without the runtime; runtime test is green). Then run `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` before claiming the work is done. If `demos/vanilla/**` changed: `pytest -q` in `demos/vanilla` (offline; no secrets).
 
-Keep using the modules that exist: `src/adapter.rs`, `src/dispatch.rs`, `src/hashing.rs`, `src/step_log.rs`, `src/compensation.rs`. Do not scaffold parallel files (`src/traits.rs`, `src/wal.rs`, `KernelRuntime`) for a test that can import these.
+Keep using the modules that exist: `src/adapter.rs`, `src/dispatch.rs`, `src/hashing.rs`, `src/db.rs`, `src/compensation.rs`. Do not scaffold parallel files (`src/traits.rs`, `src/wal.rs`, `KernelRuntime`) for a test that can import these.
 
 Property tests are optional and only for math contracts (canonical JSON / hashing). They do not replace the outer scenario.
 

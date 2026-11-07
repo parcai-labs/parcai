@@ -10,11 +10,11 @@ use serde_json::{json, Value};
 
 use crate::adapter::ResourceAdapter;
 use crate::adapters::aws::{AwsAdapter, AwsCloud, CREATE_DNS, PROVISION};
+use crate::db::{ParcaiDb, PolicyOutcome, StepInsert};
 use crate::dispatch::dispatch;
 use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
-use crate::step_log::{ParcaiDb, PolicyOutcome, StepInsert};
 use crate::unwind::{unwind_filament, UnwindReport, UnwindRequest};
 
 /// Stored label prefix for header values that are not runtime ids, so a

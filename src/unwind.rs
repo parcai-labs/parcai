@@ -8,9 +8,9 @@
 use std::collections::BTreeSet;
 
 use crate::adapter::{AdapterError, CompensationHandle, DispatchEnvelope, ResourceAdapter};
+use crate::db::{DbError, ParcaiDb};
 use crate::dispatch::dispatch;
 use crate::hashing::{FilamentId, StepId};
-use crate::step_log::{ParcaiDb, StepLogError};
 
 /// Which Pivots an unwind may pass.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,12 +163,12 @@ where
 }
 
 enum Walk {
-    Undo(crate::step_log::UnwindRow),
-    Skip(crate::step_log::UnwindRow),
-    Halt(crate::step_log::UnwindRow),
+    Undo(crate::db::UnwindRow),
+    Skip(crate::db::UnwindRow),
+    Halt(crate::db::UnwindRow),
 }
 
-fn classify(rows: Vec<crate::step_log::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
+fn classify(rows: Vec<crate::db::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
     let mut actions = Vec::new();
     for row in rows {
         if row.status == "IRREVERSIBLE" {
@@ -301,7 +301,7 @@ fn span(start: u64, end: u64) -> String {
     }
 }
 
-fn log_error(error: StepLogError) -> AdapterError {
+fn log_error(error: DbError) -> AdapterError {
     AdapterError::CompensationNotRecorded {
         detail: error.to_string(),
     }

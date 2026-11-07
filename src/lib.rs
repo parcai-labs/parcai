@@ -8,11 +8,11 @@ pub mod adapters;
 pub mod cli;
 pub mod compensation;
 pub mod control;
+pub mod db;
 pub mod dispatch;
 pub mod hashing;
 pub mod mcp;
 pub mod proxy;
-pub mod step_log;
 pub mod unwind;
 
 pub use adapter::{
@@ -29,14 +29,14 @@ pub use compensation::{
 pub use control::{
     ask, encode_error, encode_report, encode_severed, listen, socket_path, ControlCommand,
 };
+pub use db::{
+    AttemptKind, DbError, DuplicateMatch, FilamentSummary, ParcaiDb, PolicyOutcome,
+    StepAttemptRecord, StepInsert, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
+};
 pub use dispatch::{dispatch, CompensationStatus, Dispatched};
 pub use hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, CanonicalArgs,
     CanonicalJsonError, FilamentId, StepId,
-};
-pub use step_log::{
-    AttemptKind, DuplicateMatch, FilamentSummary, ParcaiDb, PolicyOutcome, StepAttemptRecord,
-    StepInsert, StepLogError, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
 };
 pub use unwind::{
     plan_unwind, unwind_filament, PivotPass, UnwindPlan, UnwindReport, UnwindRequest,

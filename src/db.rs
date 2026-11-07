@@ -166,7 +166,7 @@ pub trait StepSink {
 
 impl StepSink for crate::compensation::CompensationStack {}
 
-fn step_log_adapter_error(err: StepLogError) -> crate::adapter::AdapterError {
+fn step_log_adapter_error(err: DbError) -> crate::adapter::AdapterError {
     crate::adapter::AdapterError::CompensationNotRecorded {
         detail: format!("step log: {err}"),
     }
@@ -293,7 +293,7 @@ pub struct WouldHaveBlockedSummary {
 }
 
 #[derive(Debug)]
-pub enum StepLogError {
+pub enum DbError {
     Sqlite(rusqlite::Error),
     Json(serde_json::Error),
     StepNotFound {
@@ -307,7 +307,7 @@ pub enum StepLogError {
     InvalidData(String),
 }
 
-impl fmt::Display for StepLogError {
+impl fmt::Display for DbError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sqlite(e) => write!(f, "sqlite error: {e}"),
@@ -336,15 +336,15 @@ impl fmt::Display for StepLogError {
     }
 }
 
-impl std::error::Error for StepLogError {}
+impl std::error::Error for DbError {}
 
-impl From<rusqlite::Error> for StepLogError {
+impl From<rusqlite::Error> for DbError {
     fn from(err: rusqlite::Error) -> Self {
         Self::Sqlite(err)
     }
 }
 
-impl From<serde_json::Error> for StepLogError {
+impl From<serde_json::Error> for DbError {
     fn from(err: serde_json::Error) -> Self {
         Self::Json(err)
     }
@@ -357,13 +357,13 @@ pub struct ParcaiDb {
 
 impl ParcaiDb {
     /// Open an existing step log without creating tables.
-    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, StepLogError> {
+    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(Self { conn })
     }
 
     /// Every filament, oldest first, with compensation counts.
-    pub fn list_filaments(&self) -> Result<Vec<FilamentSummary>, StepLogError> {
+    pub fn list_filaments(&self) -> Result<Vec<FilamentSummary>, DbError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT r.filament_id, r.created_at, r.last_active_at,
@@ -394,18 +394,18 @@ impl ParcaiDb {
     }
 
     /// Open or create a persistent SQLite step log file in WAL mode.
-    pub fn open(path: impl AsRef<Path>) -> Result<Self, StepLogError> {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
         let conn = Connection::open(path)?;
         Self::init(conn)
     }
 
     /// Open an in-memory SQLite step log for tests.
-    pub fn in_memory() -> Result<Self, StepLogError> {
+    pub fn in_memory() -> Result<Self, DbError> {
         let conn = Connection::open_in_memory()?;
         Self::init(conn)
     }
 
-    fn init(conn: Connection) -> Result<Self, StepLogError> {
+    fn init(conn: Connection) -> Result<Self, DbError> {
         // High-performance WAL configuration per ADR-005 and Debt-021 overhead targets.
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -426,8 +426,8 @@ impl ParcaiDb {
 
     /// Older files called a filament a run. Rename the table and the handle
     /// column before creating the current schema.
-    fn rename_legacy_names(&self) -> Result<(), StepLogError> {
-        let has = |name: &str| -> Result<bool, StepLogError> {
+    fn rename_legacy_names(&self) -> Result<(), DbError> {
+        let has = |name: &str| -> Result<bool, DbError> {
             let count: i64 = self.conn.query_row(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
                 [name],
@@ -459,7 +459,7 @@ impl ParcaiDb {
         Ok(())
     }
 
-    fn create_schema(&self) -> Result<(), StepLogError> {
+    fn create_schema(&self) -> Result<(), DbError> {
         self.conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS filaments (
@@ -618,7 +618,7 @@ impl ParcaiDb {
         credential_id: &str,
         filament_handle_hash: Option<&str>,
         agent_id_label: Option<&str>,
-    ) -> Result<(), StepLogError> {
+    ) -> Result<(), DbError> {
         let now = now_secs();
         self.conn.execute(
             r#"
@@ -638,7 +638,7 @@ impl ParcaiDb {
     }
 
     /// Whether the runtime has issued this filament.
-    pub fn filament_exists(&self, filament_id: FilamentId) -> Result<bool, StepLogError> {
+    pub fn filament_exists(&self, filament_id: FilamentId) -> Result<bool, DbError> {
         let found: Option<i64> = self
             .conn
             .query_row(
@@ -651,7 +651,7 @@ impl ParcaiDb {
     }
 
     /// The oldest filament stored with this label, if any.
-    pub fn filament_for_label(&self, label: &str) -> Result<Option<FilamentId>, StepLogError> {
+    pub fn filament_for_label(&self, label: &str) -> Result<Option<FilamentId>, DbError> {
         let found: Option<String> = self
             .conn
             .query_row(
@@ -664,7 +664,7 @@ impl ParcaiDb {
     }
 
     /// Append a sever for this filament. It survives a restart.
-    pub fn record_sever(&self, filament_id: FilamentId) -> Result<(), StepLogError> {
+    pub fn record_sever(&self, filament_id: FilamentId) -> Result<(), DbError> {
         self.conn.execute(
             "INSERT INTO filament_controls (filament_id, kind, created_at) VALUES (?1, 'sever', ?2)",
             params![filament_id.to_string(), now_secs()],
@@ -673,7 +673,7 @@ impl ParcaiDb {
     }
 
     /// Whether the newest control row for this filament is a sever.
-    pub fn is_severed(&self, filament_id: FilamentId) -> Result<bool, StepLogError> {
+    pub fn is_severed(&self, filament_id: FilamentId) -> Result<bool, DbError> {
         let kind: Option<String> = self
             .conn
             .query_row(
@@ -686,7 +686,7 @@ impl ParcaiDb {
     }
 
     /// Highest step id recorded for this filament, or 0 before its first step.
-    pub fn last_step(&self, filament_id: FilamentId) -> Result<u64, StepLogError> {
+    pub fn last_step(&self, filament_id: FilamentId) -> Result<u64, DbError> {
         let last: Option<i64> = self.conn.query_row(
             "SELECT MAX(step_id) FROM steps WHERE filament_id = ?1",
             params![filament_id.to_string()],
@@ -701,7 +701,7 @@ impl ParcaiDb {
         credential_id: &str,
         action_hash: &str,
         window: Duration,
-    ) -> Result<Option<DuplicateMatch>, StepLogError> {
+    ) -> Result<Option<DuplicateMatch>, DbError> {
         let cutoff = now_secs().saturating_sub(window.as_secs() as i64);
 
         let mut stmt = self.conn.prepare(
@@ -734,7 +734,7 @@ impl ParcaiDb {
             Some((filament_id_str, step_id_val, token, status, output_json)) => {
                 let filament_id = parse_filament_id(&filament_id_str)?;
                 let step_id = StepId::new(step_id_val)
-                    .ok_or_else(|| StepLogError::InvalidData("step_id is 0".into()))?;
+                    .ok_or_else(|| DbError::InvalidData("step_id is 0".into()))?;
 
                 if status == "COMMITTED" {
                     let output: Value = output_json
@@ -762,12 +762,12 @@ impl ParcaiDb {
     /// Record a step as `PENDING` before dispatch (ADR-005).
     ///
     /// In Enforcing mode (`policy_outcome == Allowed`), if an identical action is
-    /// already in flight, this returns [`StepLogError::ConcurrentInFlight`].
+    /// already in flight, this returns [`DbError::ConcurrentInFlight`].
     pub fn record_pending_step(
         &self,
         step: StepInsert<'_>,
         policy_outcome: PolicyOutcome,
-    ) -> Result<(), StepLogError> {
+    ) -> Result<(), DbError> {
         let now = now_secs();
         let StepInsert {
             filament_id,
@@ -813,12 +813,12 @@ impl ParcaiDb {
                         || (msg.contains("steps.credential_id")
                             && msg.contains("steps.action_hash"))) =>
             {
-                Err(StepLogError::ConcurrentInFlight {
+                Err(DbError::ConcurrentInFlight {
                     credential_id: credential_id.to_string(),
                     action_hash: action_hash.to_string(),
                 })
             }
-            Err(e) => Err(StepLogError::Sqlite(e)),
+            Err(e) => Err(DbError::Sqlite(e)),
         }
     }
 
@@ -826,7 +826,7 @@ impl ParcaiDb {
     ///
     /// Logged as `BLOCKED` with `policy_outcome = 'blocked'`.
     /// Excluded from duplicate matching and token unique constraints (Debt-010).
-    pub fn record_blocked_step(&self, step: StepInsert<'_>) -> Result<(), StepLogError> {
+    pub fn record_blocked_step(&self, step: StepInsert<'_>) -> Result<(), DbError> {
         let now = now_secs();
         let StepInsert {
             filament_id,
@@ -871,7 +871,7 @@ impl ParcaiDb {
         filament_id: FilamentId,
         step_id: StepId,
         output: &Value,
-    ) -> Result<(), StepLogError> {
+    ) -> Result<(), DbError> {
         let now = now_secs();
         let json_str = serde_json::to_string(output)?;
         let count = self.conn.execute(
@@ -884,7 +884,7 @@ impl ParcaiDb {
         )?;
 
         if count == 0 {
-            return Err(StepLogError::StepNotFound {
+            return Err(DbError::StepNotFound {
                 filament_id,
                 step_id,
             });
@@ -898,7 +898,7 @@ impl ParcaiDb {
         filament_id: FilamentId,
         step_id: StepId,
         error_detail: &str,
-    ) -> Result<(), StepLogError> {
+    ) -> Result<(), DbError> {
         let now = now_secs();
         let payload = serde_json::json!({ "error": error_detail });
         let json_str = serde_json::to_string(&payload)?;
@@ -912,7 +912,7 @@ impl ParcaiDb {
         )?;
 
         if count == 0 {
-            return Err(StepLogError::StepNotFound {
+            return Err(DbError::StepNotFound {
                 filament_id,
                 step_id,
             });
@@ -928,7 +928,7 @@ impl ParcaiDb {
         kind: AttemptKind,
         http_status: Option<u16>,
         outcome: Option<&Value>,
-    ) -> Result<i64, StepLogError> {
+    ) -> Result<i64, DbError> {
         let now = now_secs();
         let outcome_json = outcome.map(serde_json::to_string).transpose()?;
         self.conn.execute(
@@ -953,7 +953,7 @@ impl ParcaiDb {
         &self,
         filament_id: FilamentId,
         step_id: StepId,
-    ) -> Result<Option<StepRecord>, StepLogError> {
+    ) -> Result<Option<StepRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT filament_id, step_id, credential_id, adapter_id, operation,
@@ -979,7 +979,7 @@ impl ParcaiDb {
         &self,
         filament_id: FilamentId,
         step_id: StepId,
-    ) -> Result<Vec<StepAttemptRecord>, StepLogError> {
+    ) -> Result<Vec<StepAttemptRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT attempt_id, filament_id, step_id, kind, http_status, outcome_json, created_at
@@ -1003,14 +1003,14 @@ impl ParcaiDb {
                 rusqlite::Error::FromSqlConversionFailure(
                     2,
                     rusqlite::types::Type::Integer,
-                    Box::new(StepLogError::InvalidData("step_id is 0".into())),
+                    Box::new(DbError::InvalidData("step_id is 0".into())),
                 )
             })?;
             let kind = kind_str.parse::<AttemptKind>().map_err(|_| {
                 rusqlite::Error::FromSqlConversionFailure(
                     3,
                     rusqlite::types::Type::Text,
-                    Box::new(StepLogError::InvalidData("unknown kind".into())),
+                    Box::new(DbError::InvalidData("unknown kind".into())),
                 )
             })?;
 
@@ -1033,7 +1033,7 @@ impl ParcaiDb {
     }
 
     /// Plain dump of all steps for operator audit and status inspection.
-    pub fn dump_steps(&self) -> Result<Vec<StepRecord>, StepLogError> {
+    pub fn dump_steps(&self) -> Result<Vec<StepRecord>, DbError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT filament_id, step_id, credential_id, adapter_id, operation,
@@ -1054,7 +1054,7 @@ impl ParcaiDb {
     }
 
     /// Aggregate summary of would-have-blocked steps for operator review before switching to Enforcing (Debt-020).
-    pub fn would_have_blocked_report(&self) -> Result<Vec<WouldHaveBlockedSummary>, StepLogError> {
+    pub fn would_have_blocked_report(&self) -> Result<Vec<WouldHaveBlockedSummary>, DbError> {
         let mut stmt = self.conn.prepare(
             r#"
             SELECT adapter_id, operation, COALESCE(policy_reason, 'unknown') as reason, COUNT(*) as cnt
@@ -1086,7 +1086,7 @@ impl ParcaiDb {
         &self,
         filament_id: FilamentId,
         after_step_id: Option<StepId>,
-    ) -> Result<Vec<CompensationHandle>, StepLogError> {
+    ) -> Result<Vec<CompensationHandle>, DbError> {
         let mut query = String::from(
             r#"
             SELECT handle_id, adapter_id, operation, resource_ref,
@@ -1164,7 +1164,7 @@ impl ParcaiDb {
     }
 
     /// The undo ran. A later unwind skips this row.
-    pub fn mark_compensated(&self, action_token: &str) -> Result<(), StepLogError> {
+    pub fn mark_compensated(&self, action_token: &str) -> Result<(), DbError> {
         let changed = self.conn.execute(
             r#"
             UPDATE compensations
@@ -1174,7 +1174,7 @@ impl ParcaiDb {
             params![action_token],
         )?;
         if changed == 0 {
-            return Err(StepLogError::InvalidData(format!(
+            return Err(DbError::InvalidData(format!(
                 "compensation {action_token} was not resolved"
             )));
         }
@@ -1187,7 +1187,7 @@ impl ParcaiDb {
         &self,
         filament_id: FilamentId,
         after_step_id: Option<StepId>,
-    ) -> Result<Vec<UnwindRow>, StepLogError> {
+    ) -> Result<Vec<UnwindRow>, DbError> {
         let mut query = String::from(
             r#"
             SELECT step_id, status, action_token, adapter_id, operation, resource_ref,
@@ -1255,7 +1255,7 @@ impl ParcaiDb {
     }
 
     /// Step ids in this filament that have no inverse.
-    pub fn irreversible_steps(&self, filament_id: FilamentId) -> Result<Vec<u64>, StepLogError> {
+    pub fn irreversible_steps(&self, filament_id: FilamentId) -> Result<Vec<u64>, DbError> {
         let mut stmt = self.conn.prepare(
             "SELECT step_id FROM compensations WHERE filament_id = ?1 AND status = 'IRREVERSIBLE' AND step_id IS NOT NULL",
         )?;
@@ -1268,13 +1268,13 @@ impl ParcaiDb {
     }
 
     /// The unwind passed this Pivot and did not invent an undo.
-    pub fn mark_bypassed(&self, action_token: &str) -> Result<(), StepLogError> {
+    pub fn mark_bypassed(&self, action_token: &str) -> Result<(), DbError> {
         let changed = self.conn.execute(
             "UPDATE compensations SET bypassed_at = ?1 WHERE action_token = ?2 AND status = 'IRREVERSIBLE'",
             params![now_secs(), action_token],
         )?;
         if changed == 0 {
-            return Err(StepLogError::InvalidData(format!(
+            return Err(DbError::InvalidData(format!(
                 "compensation {action_token} is not an irreversible row"
             )));
         }
@@ -1523,21 +1523,21 @@ fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
         rusqlite::Error::FromSqlConversionFailure(
             1,
             rusqlite::types::Type::Integer,
-            Box::new(StepLogError::InvalidData("step_id is 0".into())),
+            Box::new(DbError::InvalidData("step_id is 0".into())),
         )
     })?;
     let status = status_str.parse::<StepStatus>().map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
             10,
             rusqlite::types::Type::Text,
-            Box::new(StepLogError::InvalidData("invalid status".into())),
+            Box::new(DbError::InvalidData("invalid status".into())),
         )
     })?;
     let policy_outcome = outcome_str.parse::<PolicyOutcome>().map_err(|_| {
         rusqlite::Error::FromSqlConversionFailure(
             11,
             rusqlite::types::Type::Text,
-            Box::new(StepLogError::InvalidData("invalid policy outcome".into())),
+            Box::new(DbError::InvalidData("invalid policy outcome".into())),
         )
     })?;
 
@@ -1562,13 +1562,13 @@ fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {
     })
 }
 
-fn parse_filament_id(s: &str) -> Result<FilamentId, StepLogError> {
+fn parse_filament_id(s: &str) -> Result<FilamentId, DbError> {
     uuid::Uuid::parse_str(s)
         .map(FilamentId::from_uuid)
-        .map_err(|e| StepLogError::InvalidData(format!("invalid uuid for filament_id: {e}")))
+        .map_err(|e| DbError::InvalidData(format!("invalid uuid for filament_id: {e}")))
 }
 
-fn to_sqlite_err(e: StepLogError) -> rusqlite::Error {
+fn to_sqlite_err(e: DbError) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
 }
 
@@ -1773,7 +1773,7 @@ mod tests {
             },
             PolicyOutcome::Allowed,
         );
-        assert!(matches!(res, Err(StepLogError::ConcurrentInFlight { .. })));
+        assert!(matches!(res, Err(DbError::ConcurrentInFlight { .. })));
 
         // In Observe-Only mode, duplicates are allowed in the log
         let obs_res = log.record_pending_step(
