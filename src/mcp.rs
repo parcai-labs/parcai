@@ -4,7 +4,8 @@
 //! Parcai chooses the filament and passes it in `params._meta`:
 //! `parcai/filament_id` is an anonymous filament parcai minted, and
 //! `parcai/filament` is the raw `X-Parcai-Filament` header. A call with
-//! neither uses the filament this process minted at start.
+//! neither uses the filament this process minted at start, registered on
+//! that first call.
 
 use serde_json::{json, Value};
 
@@ -32,14 +33,13 @@ pub struct ToolHost<C: AwsCloud> {
 }
 
 impl<C: AwsCloud> ToolHost<C> {
+    /// The default filament is only registered when a call without parcai
+    /// metadata uses it, so a start with no such call leaves no filament file.
     pub fn new(adapter: AwsAdapter<C>, log: ParcaiDb) -> Self {
-        let filament_id = FilamentId::new();
-        log.ensure_filament(filament_id, "mcp", None, Some("mcp"))
-            .expect("filament");
         Self {
             adapter,
             log,
-            filament_id,
+            filament_id: FilamentId::new(),
         }
     }
 
@@ -96,6 +96,9 @@ impl<C: AwsCloud> ToolHost<C> {
             return Ok(filament_id);
         }
         let Some(header) = field("parcai/filament") else {
+            self.log
+                .ensure_filament(self.filament_id, "mcp", None, Some("mcp"))
+                .map_err(|error| error.to_string())?;
             return Ok(self.filament_id);
         };
         if let Ok(filament_id) = FilamentId::parse(header) {

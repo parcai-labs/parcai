@@ -1,7 +1,9 @@
-//! Append-only SQLite Step Log & WAL Audit Store (ADR-005).
+//! The runtime database: a registry plus one append-only SQLite file per
+//! filament (ADR-005, amended 2026-11-05).
 //!
 //! Grounded in ADR-005, ADR-006, Debt-005, Debt-010, and Debt-020:
-//! - Tables: `filaments`, `steps`, `step_attempts`, `compensations`.
+//! - Filament file tables: `filaments`, `steps`, `step_attempts`, `compensations`,
+//!   `filament_controls`. Registry tables: `filaments`, `action_index`.
 //! - Triggers enforce immutability: forbid `DELETE`, forbid attempt updates,
 //!   and restrict status updates to a single `PENDING -> COMMITTED | FAILED` transition.
 //! - Partial unique index on `idempotency_token` (excluding `BLOCKED` rows).
@@ -9,8 +11,10 @@
 //!   rejecting concurrent identical mutations in Enforcing mode.
 //! - Implements [`crate::compensation::CompensationLog`] for durable crash-safe compensations.
 
+use std::cell::{Ref, RefCell};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension};
@@ -331,7 +335,7 @@ impl fmt::Display for DbError {
                     "action {action_hash} is already in-flight for credential {credential_id}"
                 )
             }
-            Self::InvalidData(msg) => write!(f, "invalid step log data: {msg}"),
+            Self::InvalidData(msg) => write!(f, "invalid database data: {msg}"),
         }
     }
 }
@@ -350,117 +354,319 @@ impl From<serde_json::Error> for DbError {
     }
 }
 
-/// Append-only step log and WAL audit store backed by SQLite.
+/// `PRAGMA user_version` of a registry in the per-filament layout. A file
+/// with tables and another version is the old single-file layout.
+const LAYOUT_VERSION: i64 = 2;
+
+/// The runtime database: a registry at `PARCAI_DB` plus one SQLite file per
+/// filament at `filaments/<filament_id>.db` beside it (ADR-005 as amended
+/// 2026-11-05).
+///
+/// The registry holds the filament list, labels, and `action_index`, the
+/// cross-filament duplicate and in-flight index. Each filament file holds that
+/// filament's steps, attempts, compensations, and controls, and is the source
+/// of truth: the index is written first so it claims the in-flight slot, and
+/// is repaired from the files on open. A walk over one filament opens only
+/// that filament's file.
 pub struct ParcaiDb {
     conn: Connection,
+    database: Option<PathBuf>,
+    readonly: bool,
+    files: RefCell<BTreeMap<FilamentId, Connection>>,
+}
+
+/// Where a filament's own file lives for the registry at `database`.
+pub fn filament_file(database: &Path, filament_id: FilamentId) -> PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("filaments")
+        .join(format!("{filament_id}.db"))
 }
 
 impl ParcaiDb {
-    /// Open an existing step log without creating tables.
+    /// Open an existing registry without creating tables.
     pub fn open_readonly(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let path = path.as_ref();
         let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(Self { conn })
+        refuse_old_layout(&conn, path)?;
+        Ok(Self {
+            conn,
+            database: Some(path.to_path_buf()),
+            readonly: true,
+            files: RefCell::new(BTreeMap::new()),
+        })
     }
 
     /// Every filament, oldest first, with compensation counts.
     pub fn list_filaments(&self) -> Result<Vec<FilamentSummary>, DbError> {
         let mut stmt = self.conn.prepare(
-            r#"
-            SELECT r.filament_id, r.created_at, r.last_active_at,
-                   COALESCE(SUM(c.status = 'RESOLVED'), 0),
-                   COALESCE(SUM(c.status = 'COMPENSATED'), 0),
-                   COALESCE(SUM(c.status = 'IRREVERSIBLE'), 0)
-            FROM filaments r
-            LEFT JOIN compensations c ON c.filament_id = r.filament_id
-            GROUP BY r.filament_id, r.created_at, r.last_active_at
-            ORDER BY r.created_at
-            "#,
+            "SELECT filament_id, created_at, last_active_at FROM filaments ORDER BY created_at, rowid",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(FilamentSummary {
-                filament_id: row.get(0)?,
-                created_at: row.get(1)?,
-                last_active_at: row.get(2)?,
-                resolved: row.get(3)?,
-                compensated: row.get(4)?,
-                irreversible: row.get(5)?,
-            })
-        })?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        for (filament_id, created_at, last_active_at) in rows {
+            let file = self.file(parse_filament_id(&filament_id)?)?;
+            let (resolved, compensated, irreversible) = file.query_row(
+                r#"
+                SELECT COALESCE(SUM(status = 'RESOLVED'), 0),
+                       COALESCE(SUM(status = 'COMPENSATED'), 0),
+                       COALESCE(SUM(status = 'IRREVERSIBLE'), 0)
+                FROM compensations
+                "#,
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?;
+            out.push(FilamentSummary {
+                filament_id,
+                created_at,
+                last_active_at,
+                resolved,
+                compensated,
+                irreversible,
+            });
         }
         Ok(out)
     }
 
-    /// Open or create a persistent SQLite step log file in WAL mode.
+    /// Open or create the registry at `path` in WAL mode. Filament files go
+    /// in `filaments/` beside it.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, DbError> {
+        let path = path.as_ref();
         let conn = Connection::open(path)?;
-        Self::init(conn)
+        refuse_old_layout(&conn, path)?;
+        Self::init(conn, Some(path.to_path_buf()))
     }
 
-    /// Open an in-memory SQLite step log for tests.
+    /// Open an in-memory registry and in-memory filament files for tests.
     pub fn in_memory() -> Result<Self, DbError> {
-        let conn = Connection::open_in_memory()?;
-        Self::init(conn)
+        Self::init(Connection::open_in_memory()?, None)
     }
 
-    fn init(conn: Connection) -> Result<Self, DbError> {
-        // High-performance WAL configuration per ADR-005 and Debt-021 overhead targets.
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "synchronous", "NORMAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
-
-        let log = Self { conn };
-        log.rename_legacy_names()?;
-        log.create_schema()?;
-        // Existing files predate the bypass marker. A fresh database already
-        // has the column from create_schema; ignore the duplicate-column error.
-        let _ = log.conn.execute(
-            "ALTER TABLE compensations ADD COLUMN bypassed_at INTEGER",
-            [],
-        );
-        Ok(log)
-    }
-
-    /// Older files called a filament a run. Rename the table and the handle
-    /// column before creating the current schema.
-    fn rename_legacy_names(&self) -> Result<(), DbError> {
-        let has = |name: &str| -> Result<bool, DbError> {
-            let count: i64 = self.conn.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
-                [name],
-                |row| row.get(0),
-            )?;
-            Ok(count > 0)
+    fn init(conn: Connection, database: Option<PathBuf>) -> Result<Self, DbError> {
+        configure(&conn)?;
+        create_schema(&conn)?;
+        create_registry_schema(&conn)?;
+        conn.pragma_update(None, "user_version", LAYOUT_VERSION)?;
+        let db = Self {
+            conn,
+            database,
+            readonly: false,
+            files: RefCell::new(BTreeMap::new()),
         };
-        if has("runs")? && !has("filaments")? {
-            self.conn
-                .execute_batch("ALTER TABLE runs RENAME TO filaments;")?;
+        db.repair_index()?;
+        Ok(db)
+    }
+
+    /// The connection to this filament's own file, opened on first use. A
+    /// writable database creates the file only for a registered filament.
+    fn file(&self, filament_id: FilamentId) -> Result<Ref<'_, Connection>, DbError> {
+        if !self.files.borrow().contains_key(&filament_id) {
+            let conn = match &self.database {
+                None => {
+                    self.require_registered(filament_id)?;
+                    Connection::open_in_memory()?
+                }
+                Some(database) => {
+                    let path = filament_file(database, filament_id);
+                    if self.readonly {
+                        Connection::open_with_flags(
+                            &path,
+                            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+                        )?
+                    } else {
+                        if !path.exists() {
+                            self.require_registered(filament_id)?;
+                        }
+                        if let Some(dir) = path.parent() {
+                            std::fs::create_dir_all(dir).map_err(|error| {
+                                DbError::InvalidData(format!("{}: {error}", dir.display()))
+                            })?;
+                        }
+                        Connection::open(&path)?
+                    }
+                }
+            };
+            if !self.readonly {
+                configure(&conn)?;
+                create_schema(&conn)?;
+            }
+            self.files.borrow_mut().insert(filament_id, conn);
         }
-        let _ = self
+        Ok(Ref::map(self.files.borrow(), |files| &files[&filament_id]))
+    }
+
+    fn require_registered(&self, filament_id: FilamentId) -> Result<(), DbError> {
+        if self.filament_exists(filament_id)? {
+            Ok(())
+        } else {
+            Err(DbError::InvalidData(format!(
+                "filament {filament_id} is not registered"
+            )))
+        }
+    }
+
+    /// The filament whose step carries this idempotency token, if any. A
+    /// compensation with no step (dispatch without a step) stays in the registry.
+    fn filament_for_token(&self, token: &str) -> Result<Option<FilamentId>, DbError> {
+        let found: Option<String> = self
             .conn
-            .execute_batch("DROP TRIGGER IF EXISTS forbid_run_delete;");
-        if !has("filaments")? {
-            return Ok(());
+            .query_row(
+                "SELECT filament_id FROM action_index WHERE idempotency_token = ?1 AND status != 'BLOCKED' LIMIT 1",
+                params![token],
+                |row| row.get(0),
+            )
+            .optional()?;
+        found.map(|id| parse_filament_id(&id)).transpose()
+    }
+
+    /// Run `body` on the file that holds this token's compensation row.
+    fn with_token_file<T>(
+        &self,
+        token: &str,
+        body: impl FnOnce(&Connection) -> T,
+    ) -> Result<T, DbError> {
+        match self.filament_for_token(token)? {
+            Some(filament_id) => {
+                let file = self.file(filament_id)?;
+                Ok(body(&file))
+            }
+            None => Ok(body(&self.conn)),
         }
-        let mut stmt = self.conn.prepare("PRAGMA table_info(filaments)")?;
-        let columns: Vec<String> = stmt
-            .query_map([], |row| row.get(1))?
-            .collect::<Result<Vec<_>, _>>()?;
-        if columns.iter().any(|name| name == "run_handle_hash")
-            && columns.iter().all(|name| name != "filament_handle_hash")
-        {
-            self.conn.execute_batch(
-                "ALTER TABLE filaments RENAME COLUMN run_handle_hash TO filament_handle_hash;",
+    }
+
+    /// Make PENDING index rows match their filament files after a crash
+    /// between the two writes. A step missing from its file drops its row.
+    fn repair_index(&self) -> Result<(), DbError> {
+        let pending: Vec<(String, u64)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT filament_id, step_id FROM action_index WHERE status = 'PENDING'",
             )?;
+            let rows = stmt
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        };
+        for (filament, step_id) in pending {
+            let filament_id = parse_filament_id(&filament)?;
+            let on_disk = match &self.database {
+                Some(database) => filament_file(database, filament_id).exists(),
+                None => true,
+            };
+            let status: Option<String> = if on_disk {
+                self.file(filament_id)?
+                    .query_row(
+                        "SELECT status FROM steps WHERE filament_id = ?1 AND step_id = ?2",
+                        params![filament, step_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+            match status {
+                None => {
+                    self.conn.execute(
+                        "DELETE FROM action_index WHERE filament_id = ?1 AND step_id = ?2",
+                        params![filament, step_id],
+                    )?;
+                }
+                Some(status) if status != "PENDING" => {
+                    self.conn.execute(
+                        "UPDATE action_index SET status = ?1 WHERE filament_id = ?2 AND step_id = ?3",
+                        params![status, filament, step_id],
+                    )?;
+                }
+                Some(_) => {}
+            }
         }
         Ok(())
     }
 
-    fn create_schema(&self) -> Result<(), DbError> {
-        self.conn.execute_batch(
+    fn index_status(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+        status: &str,
+    ) -> Result<(), DbError> {
+        self.conn.execute(
+            "UPDATE action_index SET status = ?1 WHERE filament_id = ?2 AND step_id = ?3",
+            params![status, filament_id.to_string(), step_id.get()],
+        )?;
+        Ok(())
+    }
+}
+
+/// WAL configuration per ADR-005 and the Debt-021 overhead targets.
+fn configure(conn: &Connection) -> Result<(), DbError> {
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.pragma_update(None, "busy_timeout", 5000)?;
+    Ok(())
+}
+
+/// No migration from the single-file layout (owner 2026-11-06).
+fn refuse_old_layout(conn: &Connection, path: &Path) -> Result<(), DbError> {
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    let tables: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN ('filaments', 'steps', 'runs')",
+        [],
+        |row| row.get(0),
+    )?;
+    if tables > 0 && version != LAYOUT_VERSION {
+        return Err(DbError::InvalidData(format!(
+            "{} uses the old single-file layout; move it aside and start a new PARCAI_DB",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// The cross-filament index. A cache of the filament files' `steps` rows.
+fn create_registry_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS action_index (
+            credential_id TEXT NOT NULL,
+            action_hash TEXT NOT NULL,
+            filament_id TEXT NOT NULL,
+            step_id INTEGER NOT NULL,
+            idempotency_token TEXT NOT NULL,
+            status TEXT NOT NULL,
+            policy_outcome TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (filament_id, step_id)
+        );
+
+        -- Rejects concurrent identical mutations across filaments in Enforcing
+        -- mode. Observe-Only rows are excluded so they never block (Debt-020).
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_action_index_inflight
+            ON action_index (credential_id, action_hash)
+            WHERE status = 'PENDING' AND policy_outcome = 'allowed';
+
+        CREATE INDEX IF NOT EXISTS idx_action_index_window
+            ON action_index (credential_id, action_hash, created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_action_index_token
+            ON action_index (idempotency_token);
+        "#,
+    )?;
+    Ok(())
+}
+
+/// Tables shared by the registry and every filament file. In the registry
+/// only `filaments` (and step-less compensations) carry rows.
+fn create_schema(conn: &Connection) -> Result<(), DbError> {
+    conn.execute_batch(
             r#"
             CREATE TABLE IF NOT EXISTS filaments (
                 filament_id TEXT PRIMARY KEY,
@@ -608,10 +814,11 @@ impl ParcaiDb {
             END;
             "#,
         )?;
-        Ok(())
-    }
+    Ok(())
+}
 
-    /// Record or touch a filament (Debt-012).
+impl ParcaiDb {
+    /// Record or touch a filament (Debt-012) in the registry and in its own file.
     pub fn ensure_filament(
         &self,
         filament_id: FilamentId,
@@ -620,19 +827,19 @@ impl ParcaiDb {
         agent_id_label: Option<&str>,
     ) -> Result<(), DbError> {
         let now = now_secs();
-        self.conn.execute(
-            r#"
+        let upsert = r#"
             INSERT INTO filaments (filament_id, credential_id, filament_handle_hash, agent_id_label, created_at, last_active_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?5)
             ON CONFLICT(filament_id) DO UPDATE SET last_active_at = excluded.last_active_at;
-            "#,
-            params![
-                filament_id.to_string(),
-                credential_id,
-                filament_handle_hash,
-                agent_id_label,
-                now,
-            ],
+            "#;
+        let id = filament_id.to_string();
+        self.conn.execute(
+            upsert,
+            params![id, credential_id, filament_handle_hash, agent_id_label, now],
+        )?;
+        self.file(filament_id)?.execute(
+            upsert,
+            params![id, credential_id, filament_handle_hash, agent_id_label, now],
         )?;
         Ok(())
     }
@@ -665,7 +872,7 @@ impl ParcaiDb {
 
     /// Append a sever for this filament. It survives a restart.
     pub fn record_sever(&self, filament_id: FilamentId) -> Result<(), DbError> {
-        self.conn.execute(
+        self.file(filament_id)?.execute(
             "INSERT INTO filament_controls (filament_id, kind, created_at) VALUES (?1, 'sever', ?2)",
             params![filament_id.to_string(), now_secs()],
         )?;
@@ -675,7 +882,7 @@ impl ParcaiDb {
     /// Whether the newest control row for this filament is a sever.
     pub fn is_severed(&self, filament_id: FilamentId) -> Result<bool, DbError> {
         let kind: Option<String> = self
-            .conn
+            .file(filament_id)?
             .query_row(
                 "SELECT kind FROM filament_controls WHERE filament_id = ?1 ORDER BY control_id DESC LIMIT 1",
                 params![filament_id.to_string()],
@@ -687,7 +894,7 @@ impl ParcaiDb {
 
     /// Highest step id recorded for this filament, or 0 before its first step.
     pub fn last_step(&self, filament_id: FilamentId) -> Result<u64, DbError> {
-        let last: Option<i64> = self.conn.query_row(
+        let last: Option<i64> = self.file(filament_id)?.query_row(
             "SELECT MAX(step_id) FROM steps WHERE filament_id = ?1",
             params![filament_id.to_string()],
             |row| row.get(0),
@@ -704,39 +911,44 @@ impl ParcaiDb {
     ) -> Result<Option<DuplicateMatch>, DbError> {
         let cutoff = now_secs().saturating_sub(window.as_secs() as i64);
 
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT filament_id, step_id, idempotency_token, status, output_json
-            FROM steps
-            WHERE credential_id = ?1
-              AND action_hash = ?2
-              AND status IN ('COMMITTED', 'PENDING')
-              AND policy_outcome = 'allowed'
-              AND created_at >= ?3
-            ORDER BY created_at DESC
-            LIMIT 1;
-            "#,
-        )?;
-
-        let found = stmt
-            .query_row(params![credential_id, action_hash, cutoff], |row| {
-                let filament_id_str: String = row.get(0)?;
-                let step_id_val: u64 = row.get(1)?;
-                let token: String = row.get(2)?;
-                let status: String = row.get(3)?;
-                let output_json: Option<String> = row.get(4)?;
-                Ok((filament_id_str, step_id_val, token, status, output_json))
-            })
+        let found = self
+            .conn
+            .query_row(
+                r#"
+                SELECT filament_id, step_id, idempotency_token, status
+                FROM action_index
+                WHERE credential_id = ?1
+                  AND action_hash = ?2
+                  AND status IN ('COMMITTED', 'PENDING')
+                  AND policy_outcome = 'allowed'
+                  AND created_at >= ?3
+                ORDER BY created_at DESC
+                LIMIT 1;
+                "#,
+                params![credential_id, action_hash, cutoff],
+                |row| {
+                    let filament_id_str: String = row.get(0)?;
+                    let step_id_val: u64 = row.get(1)?;
+                    let token: String = row.get(2)?;
+                    let status: String = row.get(3)?;
+                    Ok((filament_id_str, step_id_val, token, status))
+                },
+            )
             .optional()?;
 
         match found {
             None => Ok(None),
-            Some((filament_id_str, step_id_val, token, status, output_json)) => {
+            Some((filament_id_str, step_id_val, token, status)) => {
                 let filament_id = parse_filament_id(&filament_id_str)?;
                 let step_id = StepId::new(step_id_val)
                     .ok_or_else(|| DbError::InvalidData("step_id is 0".into()))?;
 
                 if status == "COMMITTED" {
+                    let output_json: Option<String> = self.file(filament_id)?.query_row(
+                        "SELECT output_json FROM steps WHERE filament_id = ?1 AND step_id = ?2",
+                        params![filament_id_str, step_id_val],
+                        |row| row.get(0),
+                    )?;
                     let output: Value = output_json
                         .and_then(|s| serde_json::from_str(&s).ok())
                         .unwrap_or(Value::Null);
@@ -779,7 +991,40 @@ impl ParcaiDb {
             policy_reason,
             duplicate_of,
         } = step;
-        let res = self.conn.execute(
+        let in_flight = |res: rusqlite::Result<usize>| match res {
+            Ok(_) => Ok(()),
+            Err(rusqlite::Error::SqliteFailure(err, Some(ref msg)))
+                if err.code == ErrorCode::ConstraintViolation
+                    && (msg.contains("idx_steps_inflight_action_hash")
+                        || msg.contains("idx_action_index_inflight")
+                        || (msg.contains(".credential_id") && msg.contains(".action_hash"))) =>
+            {
+                Err(DbError::ConcurrentInFlight {
+                    credential_id: credential_id.to_string(),
+                    action_hash: action_hash.to_string(),
+                })
+            }
+            Err(e) => Err(DbError::Sqlite(e)),
+        };
+        let file = self.file(filament_id)?;
+        // The index row claims the cross-filament in-flight slot before the
+        // filament file is written.
+        in_flight(self.conn.execute(
+            r#"
+            INSERT INTO action_index (credential_id, action_hash, filament_id, step_id, idempotency_token, status, policy_outcome, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7);
+            "#,
+            params![
+                credential_id,
+                action_hash,
+                filament_id.to_string(),
+                step_id.get(),
+                idempotency_token,
+                policy_outcome.as_str(),
+                now,
+            ],
+        ))?;
+        let res = file.execute(
             r#"
             INSERT INTO steps (
                 filament_id, step_id, credential_id, adapter_id, operation,
@@ -804,22 +1049,14 @@ impl ParcaiDb {
                 now,
             ],
         );
-
-        match res {
-            Ok(_) => Ok(()),
-            Err(rusqlite::Error::SqliteFailure(err, Some(ref msg)))
-                if err.code == ErrorCode::ConstraintViolation
-                    && (msg.contains("idx_steps_inflight_action_hash")
-                        || (msg.contains("steps.credential_id")
-                            && msg.contains("steps.action_hash"))) =>
-            {
-                Err(DbError::ConcurrentInFlight {
-                    credential_id: credential_id.to_string(),
-                    action_hash: action_hash.to_string(),
-                })
-            }
-            Err(e) => Err(DbError::Sqlite(e)),
+        let written = in_flight(res);
+        if written.is_err() {
+            self.conn.execute(
+                "DELETE FROM action_index WHERE filament_id = ?1 AND step_id = ?2 AND status = 'PENDING'",
+                params![filament_id.to_string(), step_id.get()],
+            )?;
         }
+        written
     }
 
     /// Record an action blocked before dispatch (e.g., destructive or uncompensated call in Enforcing mode).
@@ -839,6 +1076,20 @@ impl ParcaiDb {
             duplicate_of,
         } = step;
         self.conn.execute(
+            r#"
+            INSERT INTO action_index (credential_id, action_hash, filament_id, step_id, idempotency_token, status, policy_outcome, created_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, 'BLOCKED', 'blocked', ?6);
+            "#,
+            params![
+                credential_id,
+                action_hash,
+                filament_id.to_string(),
+                step_id.get(),
+                idempotency_token,
+                now,
+            ],
+        )?;
+        self.file(filament_id)?.execute(
             r#"
             INSERT INTO steps (
                 filament_id, step_id, credential_id, adapter_id, operation,
@@ -874,7 +1125,7 @@ impl ParcaiDb {
     ) -> Result<(), DbError> {
         let now = now_secs();
         let json_str = serde_json::to_string(output)?;
-        let count = self.conn.execute(
+        let count = self.file(filament_id)?.execute(
             r#"
             UPDATE steps
             SET status = 'COMMITTED', output_json = ?1, resolved_at = ?2
@@ -889,7 +1140,7 @@ impl ParcaiDb {
                 step_id,
             });
         }
-        Ok(())
+        self.index_status(filament_id, step_id, "COMMITTED")
     }
 
     /// Transition a `PENDING` step to `FAILED`.
@@ -902,7 +1153,7 @@ impl ParcaiDb {
         let now = now_secs();
         let payload = serde_json::json!({ "error": error_detail });
         let json_str = serde_json::to_string(&payload)?;
-        let count = self.conn.execute(
+        let count = self.file(filament_id)?.execute(
             r#"
             UPDATE steps
             SET status = 'FAILED', output_json = ?1, resolved_at = ?2
@@ -917,7 +1168,7 @@ impl ParcaiDb {
                 step_id,
             });
         }
-        Ok(())
+        self.index_status(filament_id, step_id, "FAILED")
     }
 
     /// Append an execution or verification probe attempt to `step_attempts`.
@@ -931,7 +1182,8 @@ impl ParcaiDb {
     ) -> Result<i64, DbError> {
         let now = now_secs();
         let outcome_json = outcome.map(serde_json::to_string).transpose()?;
-        self.conn.execute(
+        let file = self.file(filament_id)?;
+        file.execute(
             r#"
             INSERT INTO step_attempts (filament_id, step_id, kind, http_status, outcome_json, created_at)
             VALUES (?1, ?2, ?3, ?4, ?5, ?6);
@@ -945,7 +1197,7 @@ impl ParcaiDb {
                 now,
             ],
         )?;
-        Ok(self.conn.last_insert_rowid())
+        Ok(file.last_insert_rowid())
     }
 
     /// Retrieve one step record by (filament_id, step_id).
@@ -954,7 +1206,8 @@ impl ParcaiDb {
         filament_id: FilamentId,
         step_id: StepId,
     ) -> Result<Option<StepRecord>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(
             r#"
             SELECT filament_id, step_id, credential_id, adapter_id, operation,
                    resource_urn, args_json, idempotency_token, action_hash,
@@ -980,7 +1233,8 @@ impl ParcaiDb {
         filament_id: FilamentId,
         step_id: StepId,
     ) -> Result<Vec<StepAttemptRecord>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(
             r#"
             SELECT attempt_id, filament_id, step_id, kind, http_status, outcome_json, created_at
             FROM step_attempts
@@ -1034,51 +1288,71 @@ impl ParcaiDb {
 
     /// Plain dump of all steps for operator audit and status inspection.
     pub fn dump_steps(&self) -> Result<Vec<StepRecord>, DbError> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT filament_id, step_id, credential_id, adapter_id, operation,
-                   resource_urn, args_json, idempotency_token, action_hash,
-                   hash_version, status, policy_outcome, policy_reason,
-                   duplicate_of, created_at, resolved_at, output_json
-            FROM steps
-            ORDER BY created_at ASC, step_id ASC;
-            "#,
-        )?;
-
-        let rows = stmt.query_map([], row_to_step_record)?;
         let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        for filament_id in self.filament_ids()? {
+            let file = self.file(filament_id)?;
+            let mut stmt = file.prepare(
+                r#"
+                SELECT filament_id, step_id, credential_id, adapter_id, operation,
+                       resource_urn, args_json, idempotency_token, action_hash,
+                       hash_version, status, policy_outcome, policy_reason,
+                       duplicate_of, created_at, resolved_at, output_json
+                FROM steps;
+                "#,
+            )?;
+            for row in stmt.query_map([], row_to_step_record)? {
+                out.push(row?);
+            }
         }
+        out.sort_by_key(|step| (step.created_at, step.step_id.get()));
         Ok(out)
     }
 
     /// Aggregate summary of would-have-blocked steps for operator review before switching to Enforcing (Debt-020).
     pub fn would_have_blocked_report(&self) -> Result<Vec<WouldHaveBlockedSummary>, DbError> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT adapter_id, operation, COALESCE(policy_reason, 'unknown') as reason, COUNT(*) as cnt
-            FROM steps
-            WHERE policy_outcome = 'would_have_blocked'
-            GROUP BY adapter_id, operation, policy_reason
-            ORDER BY cnt DESC;
-            "#,
-        )?;
-
-        let rows = stmt.query_map([], |row| {
-            Ok(WouldHaveBlockedSummary {
-                adapter_id: row.get(0)?,
-                operation: row.get(1)?,
-                reason: row.get(2)?,
-                count: row.get(3)?,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+        let mut counts: BTreeMap<(String, String, String), i64> = BTreeMap::new();
+        for filament_id in self.filament_ids()? {
+            let file = self.file(filament_id)?;
+            let mut stmt = file.prepare(
+                r#"
+                SELECT adapter_id, operation, COALESCE(policy_reason, 'unknown'), COUNT(*)
+                FROM steps
+                WHERE policy_outcome = 'would_have_blocked'
+                GROUP BY adapter_id, operation, policy_reason;
+                "#,
+            )?;
+            let rows = stmt.query_map([], |row| {
+                Ok(((row.get(0)?, row.get(1)?, row.get(2)?), row.get(3)?))
+            })?;
+            for row in rows {
+                let (key, count): ((String, String, String), i64) = row?;
+                *counts.entry(key).or_insert(0) += count;
+            }
         }
+        let mut out: Vec<WouldHaveBlockedSummary> = counts
+            .into_iter()
+            .map(
+                |((adapter_id, operation, reason), count)| WouldHaveBlockedSummary {
+                    adapter_id,
+                    operation,
+                    reason,
+                    count,
+                },
+            )
+            .collect();
+        out.sort_by_key(|summary| std::cmp::Reverse(summary.count));
         Ok(out)
+    }
+
+    /// Every registered filament, oldest first.
+    fn filament_ids(&self) -> Result<Vec<FilamentId>, DbError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT filament_id FROM filaments ORDER BY created_at, rowid")?;
+        let ids = stmt
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        ids.iter().map(|id| parse_filament_id(id)).collect()
     }
 
     /// Retrieve all resolved compensation handles for a filament (used by LIFO saga rollback).
@@ -1100,7 +1374,8 @@ impl ParcaiDb {
         }
         query.push_str(" ORDER BY step_id DESC;");
 
-        let mut stmt = self.conn.prepare(&query)?;
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(&query)?;
         let filament_id_str = filament_id.to_string();
 
         let mapper = |row: &rusqlite::Row| {
@@ -1145,34 +1420,40 @@ impl ParcaiDb {
         }
         Ok(out)
     }
+}
 
-    fn link_compensation_to_step(&self, action_token: &str) -> Result<(), CompensationError> {
-        self.conn
-            .execute(
-                r#"
+fn link_compensation_to_step(
+    conn: &Connection,
+    action_token: &str,
+) -> Result<(), CompensationError> {
+    conn.execute(
+        r#"
                 UPDATE compensations
                 SET filament_id = (SELECT filament_id FROM steps WHERE idempotency_token = ?1),
                     step_id = (SELECT step_id FROM steps WHERE idempotency_token = ?1)
                 WHERE action_token = ?1
                 "#,
-                params![action_token],
-            )
-            .map_err(|e| CompensationError::Conflict {
-                action_token: format!("{e}"),
-            })?;
-        Ok(())
-    }
+        params![action_token],
+    )
+    .map_err(|e| CompensationError::Conflict {
+        action_token: format!("{e}"),
+    })?;
+    Ok(())
+}
 
+impl ParcaiDb {
     /// The undo ran. A later unwind skips this row.
     pub fn mark_compensated(&self, action_token: &str) -> Result<(), DbError> {
-        let changed = self.conn.execute(
-            r#"
-            UPDATE compensations
-            SET status = 'COMPENSATED'
-            WHERE action_token = ?1 AND status = 'RESOLVED'
-            "#,
-            params![action_token],
-        )?;
+        let changed = self.with_token_file(action_token, |conn| {
+            conn.execute(
+                r#"
+                UPDATE compensations
+                SET status = 'COMPENSATED'
+                WHERE action_token = ?1 AND status = 'RESOLVED'
+                "#,
+                params![action_token],
+            )
+        })??;
         if changed == 0 {
             return Err(DbError::InvalidData(format!(
                 "compensation {action_token} was not resolved"
@@ -1201,7 +1482,8 @@ impl ParcaiDb {
             query.push_str(" AND step_id > ?2");
         }
         query.push_str(" ORDER BY step_id DESC;");
-        let mut stmt = self.conn.prepare(&query)?;
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(&query)?;
         let run = filament_id.to_string();
         let mapper = |row: &rusqlite::Row| {
             let step_id: u64 = row.get(0)?;
@@ -1256,7 +1538,8 @@ impl ParcaiDb {
 
     /// Step ids in this filament that have no inverse.
     pub fn irreversible_steps(&self, filament_id: FilamentId) -> Result<Vec<u64>, DbError> {
-        let mut stmt = self.conn.prepare(
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(
             "SELECT step_id FROM compensations WHERE filament_id = ?1 AND status = 'IRREVERSIBLE' AND step_id IS NOT NULL",
         )?;
         let rows = stmt.query_map(params![filament_id.to_string()], |row| row.get(0))?;
@@ -1269,10 +1552,12 @@ impl ParcaiDb {
 
     /// The unwind passed this Pivot and did not invent an undo.
     pub fn mark_bypassed(&self, action_token: &str) -> Result<(), DbError> {
-        let changed = self.conn.execute(
-            "UPDATE compensations SET bypassed_at = ?1 WHERE action_token = ?2 AND status = 'IRREVERSIBLE'",
-            params![now_secs(), action_token],
-        )?;
+        let changed = self.with_token_file(action_token, |conn| {
+            conn.execute(
+                "UPDATE compensations SET bypassed_at = ?1 WHERE action_token = ?2 AND status = 'IRREVERSIBLE'",
+                params![now_secs(), action_token],
+            )
+        })??;
         if changed == 0 {
             return Err(DbError::InvalidData(format!(
                 "compensation {action_token} is not an irreversible row"
@@ -1282,117 +1567,117 @@ impl ParcaiDb {
     }
 }
 
-impl CompensationLog for ParcaiDb {
-    fn record_pending(&mut self, pending: &PendingCompensation) -> Result<(), CompensationError> {
-        let now = now_secs();
-        let payload_json =
-            serde_json::to_string(&pending.payload).map_err(|e| CompensationError::Conflict {
-                action_token: format!("payload json error: {e}"),
-            })?;
+// CompensationLog bodies, run on whichever file holds the token.
 
-        // Check if row already exists
-        let existing: Option<(String, String, String, String, String, String)> = self
-            .conn
-            .query_row(
-                r#"
+fn record_pending_on(
+    conn: &Connection,
+    pending: &PendingCompensation,
+) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let payload_json =
+        serde_json::to_string(&pending.payload).map_err(|e| CompensationError::Conflict {
+            action_token: format!("payload json error: {e}"),
+        })?;
+
+    // Check if row already exists
+    let existing: Option<(String, String, String, String, String, String)> = conn
+        .query_row(
+            r#"
                 SELECT status, adapter_id, operation, resource_ref, inverse_operation, payload_json
                 FROM compensations
                 WHERE action_token = ?1;
                 "#,
-                params![pending.action_token],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                    ))
-                },
-            )
-            .optional()
-            .map_err(|e| CompensationError::Conflict {
-                action_token: format!("db read error: {e}"),
-            })?;
+            params![pending.action_token],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(|e| CompensationError::Conflict {
+            action_token: format!("db read error: {e}"),
+        })?;
 
-        match existing {
-            None => {
-                self.conn
-                    .execute(
-                        r#"
+    match existing {
+        None => {
+            conn.execute(
+                r#"
                         INSERT INTO compensations (
                             action_token, adapter_id, operation, resource_ref,
                             inverse_operation, payload_json, status, created_at
                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'PENDING', ?7);
                         "#,
-                        params![
-                            pending.action_token,
-                            pending.adapter_id,
-                            pending.operation,
-                            pending.resource_ref,
-                            pending.inverse_operation,
-                            payload_json,
-                            now,
-                        ],
-                    )
-                    .map_err(|e| CompensationError::Conflict {
-                        action_token: format!("{e}"),
-                    })?;
-                self.link_compensation_to_step(&pending.action_token)?;
-                Ok(())
-            }
-            Some((status, ex_adapter, ex_op, ex_ref, ex_inv, ex_payload)) => {
-                let matches_existing = status == "PENDING"
-                    && ex_adapter == pending.adapter_id
-                    && ex_op == pending.operation
-                    && ex_ref == pending.resource_ref
-                    && ex_inv == pending.inverse_operation
-                    && ex_payload == payload_json;
+                params![
+                    pending.action_token,
+                    pending.adapter_id,
+                    pending.operation,
+                    pending.resource_ref,
+                    pending.inverse_operation,
+                    payload_json,
+                    now,
+                ],
+            )
+            .map_err(|e| CompensationError::Conflict {
+                action_token: format!("{e}"),
+            })?;
+            link_compensation_to_step(conn, &pending.action_token)?;
+            Ok(())
+        }
+        Some((status, ex_adapter, ex_op, ex_ref, ex_inv, ex_payload)) => {
+            let matches_existing = status == "PENDING"
+                && ex_adapter == pending.adapter_id
+                && ex_op == pending.operation
+                && ex_ref == pending.resource_ref
+                && ex_inv == pending.inverse_operation
+                && ex_payload == payload_json;
 
-                if matches_existing {
-                    // Idempotent re-recording for same-step ghost retry succeeds
-                    self.link_compensation_to_step(&pending.action_token)?;
-                    Ok(())
-                } else {
-                    Err(CompensationError::Conflict {
-                        action_token: pending.action_token.clone(),
-                    })
-                }
+            if matches_existing {
+                // Idempotent re-recording for same-step ghost retry succeeds
+                link_compensation_to_step(conn, &pending.action_token)?;
+                Ok(())
+            } else {
+                Err(CompensationError::Conflict {
+                    action_token: pending.action_token.clone(),
+                })
             }
         }
     }
+}
 
-    fn resolve(&mut self, handle: CompensationHandle) -> Result<(), CompensationError> {
-        let now = now_secs();
-        let payload_json =
-            serde_json::to_string(&handle.payload).map_err(|e| CompensationError::Unknown {
-                action_token: format!("payload json error: {e}"),
-            })?;
+fn resolve_on(conn: &Connection, handle: CompensationHandle) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let payload_json =
+        serde_json::to_string(&handle.payload).map_err(|e| CompensationError::Unknown {
+            action_token: format!("payload json error: {e}"),
+        })?;
 
-        let status: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT status FROM compensations WHERE action_token = ?1;",
-                params![handle.handle_id],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| CompensationError::Unknown {
-                action_token: format!("{e}"),
-            })?;
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1;",
+            params![handle.handle_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| CompensationError::Unknown {
+            action_token: format!("{e}"),
+        })?;
 
-        match status {
-            None => Err(CompensationError::Unknown {
-                action_token: handle.handle_id,
-            }),
-            Some(st) if st != "PENDING" => Err(CompensationError::NotPending {
-                action_token: handle.handle_id,
-            }),
-            Some(_) => {
-                self.conn
-                    .execute(
-                        r#"
+    match status {
+        None => Err(CompensationError::Unknown {
+            action_token: handle.handle_id,
+        }),
+        Some(st) if st != "PENDING" => Err(CompensationError::NotPending {
+            action_token: handle.handle_id,
+        }),
+        Some(_) => {
+            conn.execute(
+                r#"
                         UPDATE compensations
                         SET status = 'RESOLVED',
                             handle_id = ?1,
@@ -1401,44 +1686,43 @@ impl CompensationLog for ParcaiDb {
                             resolved_at = ?4
                         WHERE action_token = ?1;
                         "#,
-                        params![
-                            handle.handle_id,
-                            handle.idempotency_token,
-                            payload_json,
-                            now,
-                        ],
-                    )
-                    .map_err(|e| CompensationError::Unknown {
-                        action_token: format!("{e}"),
-                    })?;
-                Ok(())
-            }
-        }
-    }
-
-    fn discard(&mut self, action_token: &str) -> Result<(), CompensationError> {
-        let now = now_secs();
-        let status: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT status FROM compensations WHERE action_token = ?1;",
-                params![action_token],
-                |row| row.get(0),
+                params![
+                    handle.handle_id,
+                    handle.idempotency_token,
+                    payload_json,
+                    now,
+                ],
             )
-            .optional()
             .map_err(|e| CompensationError::Unknown {
                 action_token: format!("{e}"),
             })?;
+            Ok(())
+        }
+    }
+}
 
-        match status {
-            None => Err(CompensationError::Unknown {
-                action_token: action_token.to_string(),
-            }),
-            Some(st) if st != "PENDING" => Err(CompensationError::NotPending {
-                action_token: action_token.to_string(),
-            }),
-            Some(_) => {
-                self.conn
+fn discard_on(conn: &Connection, action_token: &str) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1;",
+            params![action_token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| CompensationError::Unknown {
+            action_token: format!("{e}"),
+        })?;
+
+    match status {
+        None => Err(CompensationError::Unknown {
+            action_token: action_token.to_string(),
+        }),
+        Some(st) if st != "PENDING" => Err(CompensationError::NotPending {
+            action_token: action_token.to_string(),
+        }),
+        Some(_) => {
+            conn
                     .execute(
                         "UPDATE compensations SET status = 'DISCARDED', resolved_at = ?1 WHERE action_token = ?2;",
                         params![now, action_token],
@@ -1446,56 +1730,92 @@ impl CompensationLog for ParcaiDb {
                     .map_err(|e| CompensationError::Unknown {
                         action_token: format!("{e}"),
                     })?;
-                Ok(())
-            }
+            Ok(())
         }
+    }
+}
+
+fn record_irreversible_on(
+    conn: &Connection,
+    mark: &crate::compensation::IrreversibleCompensation,
+) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let existing: Option<String> = conn
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1;",
+            params![mark.action_token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| CompensationError::Conflict {
+            action_token: format!("db read error: {e}"),
+        })?;
+    match existing {
+        None => {
+            conn.execute(
+                r#"
+                        INSERT INTO compensations (
+                            action_token, adapter_id, operation, resource_ref,
+                            inverse_operation, payload_json, status, created_at
+                        ) VALUES (?1, ?2, ?3, ?4, '', '{}', 'IRREVERSIBLE', ?5);
+                        "#,
+                params![
+                    mark.action_token,
+                    mark.adapter_id,
+                    mark.operation,
+                    mark.resource_ref,
+                    now,
+                ],
+            )
+            .map_err(|e| CompensationError::Conflict {
+                action_token: format!("{e}"),
+            })?;
+            link_compensation_to_step(conn, &mark.action_token)?;
+            Ok(())
+        }
+        Some(status) if status == "IRREVERSIBLE" => Ok(()),
+        Some(_) => Err(CompensationError::Conflict {
+            action_token: mark.action_token.clone(),
+        }),
+    }
+}
+
+impl CompensationLog for ParcaiDb {
+    fn record_pending(&mut self, pending: &PendingCompensation) -> Result<(), CompensationError> {
+        self.on_token(&pending.action_token, |conn| {
+            record_pending_on(conn, pending)
+        })
+    }
+
+    fn resolve(&mut self, handle: CompensationHandle) -> Result<(), CompensationError> {
+        let token = handle.handle_id.clone();
+        self.on_token(&token, |conn| resolve_on(conn, handle))
+    }
+
+    fn discard(&mut self, action_token: &str) -> Result<(), CompensationError> {
+        self.on_token(action_token, |conn| discard_on(conn, action_token))
     }
 
     fn record_irreversible(
         &mut self,
         mark: &crate::compensation::IrreversibleCompensation,
     ) -> Result<(), CompensationError> {
-        let now = now_secs();
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT status FROM compensations WHERE action_token = ?1;",
-                params![mark.action_token],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|e| CompensationError::Conflict {
-                action_token: format!("db read error: {e}"),
-            })?;
-        match existing {
-            None => {
-                self.conn
-                    .execute(
-                        r#"
-                        INSERT INTO compensations (
-                            action_token, adapter_id, operation, resource_ref,
-                            inverse_operation, payload_json, status, created_at
-                        ) VALUES (?1, ?2, ?3, ?4, '', '{}', 'IRREVERSIBLE', ?5);
-                        "#,
-                        params![
-                            mark.action_token,
-                            mark.adapter_id,
-                            mark.operation,
-                            mark.resource_ref,
-                            now,
-                        ],
-                    )
-                    .map_err(|e| CompensationError::Conflict {
-                        action_token: format!("{e}"),
-                    })?;
-                self.link_compensation_to_step(&mark.action_token)?;
-                Ok(())
-            }
-            Some(status) if status == "IRREVERSIBLE" => Ok(()),
-            Some(_) => Err(CompensationError::Conflict {
-                action_token: mark.action_token.clone(),
-            }),
-        }
+        self.on_token(&mark.action_token, |conn| {
+            record_irreversible_on(conn, mark)
+        })
+    }
+}
+
+impl ParcaiDb {
+    fn on_token(
+        &self,
+        token: &str,
+        body: impl FnOnce(&Connection) -> Result<(), CompensationError>,
+    ) -> Result<(), CompensationError> {
+        self.with_token_file(token, body)
+            .map_err(|error| CompensationError::Unknown {
+                action_token: format!("{error}"),
+            })?
     }
 }
 
@@ -1631,7 +1951,7 @@ mod tests {
         assert_eq!(record.status, StepStatus::Pending);
 
         // 2. Immutability trigger: DELETE fails
-        let del_res = log.conn.execute(
+        let del_res = log.file(filament_id).unwrap().execute(
             "DELETE FROM steps WHERE filament_id = ?1;",
             params![filament_id.to_string()],
         );
@@ -1646,7 +1966,7 @@ mod tests {
         assert!(committed.output_json.is_some());
 
         // 4. Revert trigger: Cannot transition from COMMITTED back to PENDING or FAILED
-        let revert_res = log.conn.execute(
+        let revert_res = log.file(filament_id).unwrap().execute(
             "UPDATE steps SET status = 'FAILED' WHERE filament_id = ?1 AND step_id = ?2;",
             params![filament_id.to_string(), step_id.get()],
         );

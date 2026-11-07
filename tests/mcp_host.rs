@@ -127,6 +127,45 @@ fn tools_call_does_not_offer_a_rewind_tool() {
 }
 
 #[test]
+fn a_start_with_no_calls_leaves_no_filament() {
+    // Behind parcai every call names its filament, so the host's own default
+    // filament must not be created until a call actually needs it. Setup: start
+    // the host and list tools, then make one call without parcai metadata.
+    // Success: nothing is registered and no filament file exists before that
+    // call; after it, there is exactly one filament with its file.
+    let dir = std::env::temp_dir().join(format!("mcp-lazy-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("steps.db");
+    let adapter = AwsAdapter::new(
+        AwsSettings {
+            region: "us-east-1".into(),
+            image_id: "ami-test".into(),
+            hosted_zone_id: "ZTEST".into(),
+            subnet_id: None,
+        },
+        Scripted {
+            state: Rc::new(State::default()),
+        },
+    );
+    let mut host = ToolHost::new(adapter, ParcaiDb::open(&db_path).unwrap());
+    host.handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+        .unwrap();
+    let reader = ParcaiDb::open_readonly(&db_path).unwrap();
+    assert!(reader.list_filaments().unwrap().is_empty());
+    assert!(!dir.join("filaments").exists());
+
+    host.handle(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"provision_aws_ec2","arguments":{"instance_type":"t3.micro"}}}"#,
+    )
+    .unwrap();
+    let listed = reader.list_filaments().unwrap();
+    assert_eq!(listed.len(), 1);
+    let only = agent_runtime::hashing::FilamentId::parse(&listed[0].filament_id).unwrap();
+    assert!(agent_runtime::db::filament_file(&db_path, only).exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn sever_refuses_later_tool_calls_and_leaves_resources() {
     // Sever ends tool access for this filament. Setup: one instance, then sever.
     // Success: a second provision is refused and the instance is still there.

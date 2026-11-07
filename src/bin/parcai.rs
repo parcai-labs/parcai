@@ -47,7 +47,7 @@ fn main() -> ExitCode {
             let log = match ParcaiDb::open_readonly(&database) {
                 Ok(log) => log,
                 Err(error) => {
-                    eprintln!("step log: {error}");
+                    eprintln!("PARCAI_DB: {error}");
                     return ExitCode::from(1);
                 }
             };
@@ -189,14 +189,14 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
     let log = match ParcaiDb::open_readonly(database) {
         Ok(log) => log,
         Err(error) => {
-            eprintln!("step log: {error}");
+            eprintln!("PARCAI_DB: {error}");
             return ExitCode::from(1);
         }
     };
     let filaments = match log.list_filaments() {
         Ok(filaments) => filaments,
         Err(error) => {
-            eprintln!("step log: {error}");
+            eprintln!("PARCAI_DB: {error}");
             return ExitCode::from(1);
         }
     };
@@ -219,14 +219,14 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
     let log = match ParcaiDb::open_readonly(database) {
         Ok(log) => log,
         Err(error) => {
-            eprintln!("step log: {error}");
+            eprintln!("PARCAI_DB: {error}");
             return ExitCode::from(1);
         }
     };
     let steps = match log.dump_steps() {
         Ok(steps) => steps,
         Err(error) => {
-            eprintln!("step log: {error}");
+            eprintln!("PARCAI_DB: {error}");
             return ExitCode::from(1);
         }
     };

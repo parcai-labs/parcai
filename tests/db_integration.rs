@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use agent_runtime::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
-    CompensationHandle, CompensationLog, CompensationStatus, DispatchEnvelope, DuplicateMatch,
-    FilamentId, ParcaiDb, PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult,
-    ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
+    CompensationHandle, CompensationLog, CompensationStatus, DbError, DispatchEnvelope,
+    DuplicateMatch, FilamentId, ParcaiDb, PendingCompensation, PolicyOutcome, ProbeOutcome,
+    ProbeResult, ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -621,11 +621,234 @@ fn a_sever_is_its_own_append_only_row_and_is_not_a_step() {
     assert!(!log.is_severed(other).unwrap());
     assert_eq!(log.last_step(severed).unwrap(), 0);
 
-    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let raw =
+        rusqlite::Connection::open(agent_runtime::db::filament_file(&db_path, severed)).unwrap();
     assert!(raw.execute("DELETE FROM filament_controls", []).is_err());
     assert!(raw
         .execute("UPDATE filament_controls SET kind = 'mend'", [])
         .is_err());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn insert<'a>(
+    filament_id: FilamentId,
+    target: &'a ActionTarget<'a>,
+    token: &'a str,
+    hash: &'a str,
+) -> StepInsert<'a> {
+    StepInsert {
+        filament_id,
+        step_id: StepId::FIRST,
+        credential_id: "cred_split",
+        target,
+        idempotency_token: token,
+        action_hash: hash,
+        policy_reason: None,
+        duplicate_of: None,
+    }
+}
+
+fn split_target(args: &agent_runtime::CanonicalArgs) -> ActionTarget<'_> {
+    ActionTarget {
+        adapter_id: "aws",
+        operation: "provision_aws_ec2",
+        args,
+        resource_urn: "aws:ec2:instance",
+    }
+}
+
+fn count(path: &std::path::Path, sql: &str) -> i64 {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(sql, [], |row| row.get(0))
+        .unwrap()
+}
+
+#[test]
+fn each_filament_has_its_own_file_and_the_registry_spans_them() {
+    // ADR-005 as amended 2026-11-05 and owner 2026-11-06: each filament has
+    // its own SQLite file beside PARCAI_DB, and PARCAI_DB is a shared
+    // registry. Setup: filaments A and B record the same action under one
+    // credential, then B's file is moved away. Success: each step is in its
+    // own filament file and not in the registry; while A's identical call is
+    // PENDING, B's is refused as in flight; after A commits, the duplicate
+    // lookup returns A's receipt; `fila` and the step dump span both; and with
+    // B's file gone, A's step, compensation, and unwind reads still work.
+    let dir = std::env::temp_dir().join(format!("parcai_split_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let a = FilamentId::new();
+    let b = FilamentId::new();
+    let args = canonical_json(r#"{"instance_type":"t3.micro"}"#).unwrap();
+    let target = split_target(&args);
+
+    let mut log = ParcaiDb::open(&db_path).unwrap();
+    log.ensure_filament(a, "cred_split", None, Some("a"))
+        .unwrap();
+    log.ensure_filament(b, "cred_split", None, Some("b"))
+        .unwrap();
+    log.record_pending_step(
+        insert(a, &target, "token_a", "hash_same"),
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    assert!(matches!(
+        log.record_pending_step(
+            insert(b, &target, "token_b", "hash_same"),
+            PolicyOutcome::Allowed
+        ),
+        Err(DbError::ConcurrentInFlight { .. })
+    ));
+    log.record_pending(&PendingCompensation {
+        action_token: "token_a".into(),
+        adapter_id: "aws".into(),
+        operation: "provision_aws_ec2".into(),
+        resource_ref: "i-a".into(),
+        inverse_operation: "terminate_instances".into(),
+        payload: json!({}),
+    })
+    .unwrap();
+    log.commit_step(a, StepId::FIRST, &json!({"instance_id": "i-a"}))
+        .unwrap();
+    log.record_pending_step(
+        insert(b, &target, "token_b", "hash_b"),
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    log.commit_step(b, StepId::FIRST, &json!({"instance_id": "i-b"}))
+        .unwrap();
+
+    match log
+        .check_duplicate("cred_split", "hash_same", Duration::from_secs(3600))
+        .unwrap()
+    {
+        Some(DuplicateMatch::Committed {
+            filament_id,
+            output,
+            ..
+        }) => {
+            assert_eq!(filament_id, a);
+            assert_eq!(output["instance_id"], "i-a");
+        }
+        other => panic!("expected A's committed receipt, got {other:?}"),
+    }
+    drop(log);
+
+    let file_a = agent_runtime::db::filament_file(&db_path, a);
+    let file_b = agent_runtime::db::filament_file(&db_path, b);
+    assert_eq!(file_a, dir.join("filaments").join(format!("{a}.db")));
+    assert_eq!(count(&file_a, "SELECT COUNT(*) FROM steps"), 1);
+    assert_eq!(
+        count(
+            &file_a,
+            &format!("SELECT COUNT(*) FROM steps WHERE filament_id = '{a}'")
+        ),
+        1
+    );
+    assert_eq!(count(&file_b, "SELECT COUNT(*) FROM steps"), 1);
+    assert_eq!(count(&db_path, "SELECT COUNT(*) FROM steps"), 0);
+
+    let log = ParcaiDb::open_readonly(&db_path).unwrap();
+    assert_eq!(log.list_filaments().unwrap().len(), 2);
+    assert_eq!(log.dump_steps().unwrap().len(), 2);
+    drop(log);
+
+    fs::rename(&file_b, dir.join("b.moved")).unwrap();
+    let mut log = ParcaiDb::open(&db_path).unwrap();
+    assert!(log.get_step(a, StepId::FIRST).unwrap().is_some());
+    log.resolve(CompensationHandle {
+        handle_id: "token_a".into(),
+        adapter_id: "aws".into(),
+        operation: "provision_aws_ec2".into(),
+        resource_ref: "aws:ec2:instance/i-a".into(),
+        inverse_operation: "terminate_instances".into(),
+        payload: json!({"InstanceId": "i-a"}),
+        idempotency_token: "undo_a".into(),
+    })
+    .unwrap();
+    assert_eq!(log.unwind_rows(a, None).unwrap().len(), 1);
+    log.mark_compensated("token_a").unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_registry_index_is_repaired_from_the_filament_files_on_open() {
+    // Owner 2026-11-06: the filament file is the source of truth and the
+    // registry index is a cache. Setup: a step committed in its filament file
+    // while the index still says PENDING (a crash between the two writes),
+    // and an index row whose step was never written. Success: after reopening,
+    // the first reads as a committed duplicate, and the orphan no longer
+    // blocks the same action as in flight.
+    let dir = std::env::temp_dir().join(format!("parcai_repair_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let a = FilamentId::new();
+    let args = canonical_json(r#"{"instance_type":"t3.micro"}"#).unwrap();
+    let target = split_target(&args);
+    {
+        let log = ParcaiDb::open(&db_path).unwrap();
+        log.ensure_filament(a, "cred_split", None, None).unwrap();
+        log.record_pending_step(
+            insert(a, &target, "token_a", "hash_a"),
+            PolicyOutcome::Allowed,
+        )
+        .unwrap();
+    }
+    let file_a = agent_runtime::db::filament_file(&db_path, a);
+    rusqlite::Connection::open(&file_a)
+        .unwrap()
+        .execute(
+            "UPDATE steps SET status = 'COMMITTED', output_json = '{\"instance_id\":\"i-a\"}' WHERE step_id = 1",
+            [],
+        )
+        .unwrap();
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO action_index (credential_id, action_hash, filament_id, step_id, idempotency_token, status, policy_outcome, created_at)
+             VALUES ('cred_split', 'hash_orphan', ?1, 2, 'token_orphan', 'PENDING', 'allowed', strftime('%s','now'))",
+            [a.to_string()],
+        )
+        .unwrap();
+
+    let log = ParcaiDb::open(&db_path).unwrap();
+    assert!(matches!(
+        log.check_duplicate("cred_split", "hash_a", Duration::from_secs(3600))
+            .unwrap(),
+        Some(DuplicateMatch::Committed { .. })
+    ));
+    let next = StepId::new(2).unwrap();
+    log.record_pending_step(
+        StepInsert {
+            step_id: next,
+            ..insert(a, &target, "token_next", "hash_orphan")
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_old_single_file_database_is_refused() {
+    // Owner 2026-11-06: no migration from the single-file layout. Setup: a
+    // PARCAI_DB written in the old layout (a steps table and no format mark).
+    // Success: opening it fails with a message that says to move it aside.
+    let dir = std::env::temp_dir().join(format!("parcai_old_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE filaments (filament_id TEXT PRIMARY KEY);
+             CREATE TABLE steps (filament_id TEXT, step_id INTEGER);",
+        )
+        .unwrap();
+    let error = match ParcaiDb::open(&db_path) {
+        Ok(_) => panic!("old layout must be refused"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("move it aside"), "{error}");
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -816,7 +1039,9 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
             AttemptKind::Probe,
         ]
     );
-    let reader = rusqlite::Connection::open(&db_path).unwrap();
+    let reader =
+        rusqlite::Connection::open(agent_runtime::db::filament_file(&db_path, filament_id))
+            .unwrap();
     let status: String = reader
         .query_row(
             "SELECT status FROM compensations WHERE action_token = ?1",

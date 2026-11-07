@@ -205,14 +205,15 @@ fn irreversible_call_leaves_a_row_the_rewind_can_see() {
     };
     commit(&mut log, &adapter, filament_id, 1, "send_email");
 
-    let status: String = rusqlite::Connection::open(&db)
-        .unwrap()
-        .query_row(
-            "SELECT status FROM compensations WHERE action_token = 'step-1'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let status: String =
+        rusqlite::Connection::open(agent_runtime::db::filament_file(&db, filament_id))
+            .unwrap()
+            .query_row(
+                "SELECT status FROM compensations WHERE action_token = 'step-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
     assert_eq!(status, "IRREVERSIBLE");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -289,14 +290,17 @@ fn force_all_passes_every_pivot_without_inventing_an_undo() {
         vec!["delete_dns_record", "terminate_instances"]
     );
     assert_eq!(report.halted_at, None);
-    let bypassed: Option<i64> = rusqlite::Connection::open(dir.join("steps.db"))
-        .unwrap()
-        .query_row(
-            "SELECT bypassed_at FROM compensations WHERE action_token = 'step-2'",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap();
+    let bypassed: Option<i64> = rusqlite::Connection::open(agent_runtime::db::filament_file(
+        &dir.join("steps.db"),
+        filament_id,
+    ))
+    .unwrap()
+    .query_row(
+        "SELECT bypassed_at FROM compensations WHERE action_token = 'step-2'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap();
     assert!(bypassed.is_some());
     std::fs::remove_dir_all(dir).unwrap();
 }
