@@ -852,6 +852,49 @@ fn an_old_single_file_database_is_refused() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[test]
+fn unwinding_is_a_committed_state_in_the_filament_file() {
+    // ADR-007, owner 2026-11-05: the unwind guard is a committed IDLE or
+    // UNWINDING row in the filament's own file, so a second process cannot
+    // start a second walk. Setup: two separate connections to one PARCAI_DB
+    // and one filament. Success: a new filament is IDLE; the first connection
+    // moves it to UNWINDING; the second connection sees UNWINDING, cannot
+    // begin, and `fila` shows UNWINDING; after finish it is IDLE and can begin
+    // again. The row is in the filament file.
+    let dir = std::env::temp_dir().join(format!("parcai_state_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let first = ParcaiDb::open(&db_path).unwrap();
+    let filament_id = FilamentId::new();
+    first
+        .ensure_filament(filament_id, "cred_state", None, None)
+        .unwrap();
+    let second = ParcaiDb::open(&db_path).unwrap();
+
+    assert!(!second.is_unwinding(filament_id).unwrap());
+    assert!(first.begin_unwind(filament_id).unwrap());
+    assert!(second.is_unwinding(filament_id).unwrap());
+    assert!(!second.begin_unwind(filament_id).unwrap());
+    let listed = ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .list_filaments()
+        .unwrap();
+    assert_eq!(listed[0].state, "UNWINDING");
+    assert_eq!(
+        count(
+            &agent_runtime::db::filament_file(&db_path, filament_id),
+            "SELECT COUNT(*) FROM filament_state WHERE state = 'UNWINDING'"
+        ),
+        1
+    );
+
+    first.finish_unwind(filament_id).unwrap();
+    assert!(!second.is_unwinding(filament_id).unwrap());
+    assert!(second.begin_unwind(filament_id).unwrap());
+    drop((first, second));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 fn open_lost_response_log(label: &str) -> (ParcaiDb, FilamentId) {
     let temp_dir =
         std::env::temp_dir().join(format!("agent_runtime_{label}_{}", uuid::Uuid::now_v7()));

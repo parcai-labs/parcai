@@ -2,6 +2,7 @@
 
 use std::cell::RefCell;
 
+use agent_runtime::unwind::spawn_unwind;
 use agent_runtime::{
     canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, CompensationHandle,
     DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass, PolicyOutcome,
@@ -369,6 +370,161 @@ fn force_all_undoes_every_compensatable_step() {
             .count(),
         0
     );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Sends inverses only. Each inverse waits until the test opens the gate,
+/// and fails if `fail` is set. It can move to the walk's thread.
+struct GatedInverses {
+    gate: std::sync::mpsc::Receiver<()>,
+    sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    fail: bool,
+}
+
+impl ResourceAdapter for GatedInverses {
+    fn adapter_id(&self) -> &str {
+        "demo"
+    }
+
+    fn resource_urn(&self, operation: &str, _args: &Value) -> Result<String, AdapterError> {
+        Ok(format!("demo:{operation}"))
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        _envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let _ = self.gate.recv();
+        if self.fail {
+            return Err(AdapterError::Execution {
+                adapter_id: "demo".into(),
+                detail: "inverse refused".into(),
+            });
+        }
+        let operation = envelope.envelope().operation.clone();
+        self.sent.lock().unwrap().push(operation);
+        Ok(json!({}))
+    }
+
+    fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
+        ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone())
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        Err(AdapterError::Irreversible {
+            adapter_id: "demo".into(),
+            operation: envelope.operation.clone(),
+        })
+    }
+
+    fn resolve_compensation(
+        &self,
+        _pending: &PendingCompensation,
+        _outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        unreachable!("inverses are not compensated")
+    }
+}
+
+#[test]
+fn unwind_returns_once_unwinding_is_committed_and_finishes_in_the_background() {
+    // ADR-007, owner 2026-11-05: from the operator's side unwind is
+    // asynchronous. The command commits UNWINDING in the filament file and
+    // returns; the walk continues. A second unwind that sees UNWINDING does
+    // not start another walk. Setup: an instance and a DNS record, then an
+    // unwind whose inverses wait at a gate. Success: the call returns while
+    // nothing has been undone and the file says UNWINDING; a second unwind
+    // from another connection is refused; after the gate opens the walk
+    // undoes DNS then the instance, and the file is IDLE again.
+    let (dir, mut log, filament_id, adapter) = open_log("spawn");
+    let db = dir.join("steps.db");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
+    drop(log);
+
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let walk = spawn_unwind(
+        GatedInverses {
+            gate,
+            sent: sent.clone(),
+            fail: false,
+        },
+        ParcaiDb::open(&db).unwrap(),
+        filament_id,
+        UnwindRequest::keep(None),
+    )
+    .unwrap();
+
+    let reader = ParcaiDb::open(&db).unwrap();
+    assert!(reader.is_unwinding(filament_id).unwrap());
+    assert!(sent.lock().unwrap().is_empty());
+    let (_never, idle_gate) = std::sync::mpsc::channel();
+    let second = spawn_unwind(
+        GatedInverses {
+            gate: idle_gate,
+            sent: sent.clone(),
+            fail: false,
+        },
+        ParcaiDb::open(&db).unwrap(),
+        filament_id,
+        UnwindRequest::keep(None),
+    );
+    let refused = format!("{:?}", second.expect_err("second unwind refused"));
+    assert!(refused.contains("UNWINDING"), "{refused}");
+
+    drop(open_gate);
+    let report = walk.join().unwrap().unwrap();
+    assert_eq!(
+        inverses(&report),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert_eq!(
+        *sent.lock().unwrap(),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert!(!reader.is_unwinding(filament_id).unwrap());
+    drop(reader);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unwind_whose_inverse_fails_leaves_the_filament_unwinding() {
+    // ADR-007, owner 2026-11-05: a walk that does not finish leaves the file
+    // UNWINDING, and the next unwind does not resume it (resume is a
+    // fast-follow). Setup: one instance, then an unwind whose inverse fails.
+    // Success: the unwind returns the error, the file still says UNWINDING,
+    // and a second unwind is refused before any inverse is sent.
+    let (dir, mut log, filament_id, adapter) = open_log("stuck");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    drop(open_gate);
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let failing = GatedInverses {
+        gate,
+        sent: sent.clone(),
+        fail: true,
+    };
+
+    let first = unwind_filament(&failing, &mut log, filament_id, UnwindRequest::keep(None));
+    assert!(first.is_err());
+    assert!(log.is_unwinding(filament_id).unwrap());
+
+    let second = unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None));
+    let refused = format!("{:?}", second.expect_err("second unwind refused"));
+    assert!(refused.contains("UNWINDING"), "{refused}");
+    assert!(adapter.undos.borrow().is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

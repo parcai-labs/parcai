@@ -101,7 +101,9 @@ pub fn plan_unwind(
     })
 }
 
-/// Undo committed side effects after `request.keep_through`.
+/// Undo committed side effects after `request.keep_through`. The filament
+/// file says `UNWINDING` before the first inverse and `IDLE` after the last.
+/// A walk that fails leaves it `UNWINDING`, and later unwinds are refused.
 pub fn unwind_filament<A>(
     adapter: &A,
     log: &mut ParcaiDb,
@@ -111,6 +113,31 @@ pub fn unwind_filament<A>(
 where
     A: ResourceAdapter + ?Sized,
 {
+    begin(log, filament_id, &request)?;
+    walk(adapter, log, filament_id, request)
+}
+
+/// Commit `UNWINDING`, then return while the walk runs on its own thread.
+pub fn spawn_unwind<A>(
+    adapter: A,
+    mut log: ParcaiDb,
+    filament_id: FilamentId,
+    request: UnwindRequest,
+) -> Result<std::thread::JoinHandle<Result<UnwindReport, AdapterError>>, AdapterError>
+where
+    A: ResourceAdapter + Send + 'static,
+{
+    begin(&log, filament_id, &request)?;
+    Ok(std::thread::spawn(move || {
+        walk(&adapter, &mut log, filament_id, request)
+    }))
+}
+
+fn begin(
+    log: &ParcaiDb,
+    filament_id: FilamentId,
+    request: &UnwindRequest,
+) -> Result<(), AdapterError> {
     if let PivotPass::Only(steps) = &request.pivots {
         let pivots = log.irreversible_steps(filament_id).map_err(log_error)?;
         for step in steps {
@@ -121,7 +148,23 @@ where
             }
         }
     }
+    if !log.begin_unwind(filament_id).map_err(log_error)? {
+        return Err(AdapterError::CompensationNotRecorded {
+            detail: format!("filament {filament_id} is already UNWINDING"),
+        });
+    }
+    Ok(())
+}
 
+fn walk<A>(
+    adapter: &A,
+    log: &mut ParcaiDb,
+    filament_id: FilamentId,
+    request: UnwindRequest,
+) -> Result<UnwindReport, AdapterError>
+where
+    A: ResourceAdapter + ?Sized,
+{
     let rows = log
         .unwind_rows(filament_id, request.keep_through)
         .map_err(log_error)?;
@@ -159,6 +202,7 @@ where
             }
         }
     }
+    log.finish_unwind(filament_id).map_err(log_error)?;
     Ok(UnwindReport { undone, halted_at })
 }
 

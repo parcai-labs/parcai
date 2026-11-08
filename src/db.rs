@@ -277,6 +277,8 @@ pub struct FilamentSummary {
     pub resolved: i64,
     pub compensated: i64,
     pub irreversible: i64,
+    /// `IDLE` or `UNWINDING`, from the filament's own file.
+    pub state: String,
 }
 
 /// One compensation row an unwind may undo or stop on.
@@ -414,7 +416,9 @@ impl ParcaiDb {
             .collect::<Result<Vec<_>, _>>()?;
         let mut out = Vec::new();
         for (filament_id, created_at, last_active_at) in rows {
-            let file = self.file(parse_filament_id(&filament_id)?)?;
+            let id = parse_filament_id(&filament_id)?;
+            let state = self.state(id)?;
+            let file = self.file(id)?;
             let (resolved, compensated, irreversible) = file.query_row(
                 r#"
                 SELECT COALESCE(SUM(status = 'RESOLVED'), 0),
@@ -432,9 +436,51 @@ impl ParcaiDb {
                 resolved,
                 compensated,
                 irreversible,
+                state,
             });
         }
         Ok(out)
+    }
+
+    /// Move the filament from `IDLE` to `UNWINDING` in its own file. Returns
+    /// false if it is already `UNWINDING`, including from another process.
+    pub fn begin_unwind(&self, filament_id: FilamentId) -> Result<bool, DbError> {
+        let file = self.file(filament_id)?;
+        let now = now_secs();
+        file.execute(
+            "INSERT OR IGNORE INTO filament_state (filament_id, state, updated_at) VALUES (?1, 'IDLE', ?2)",
+            params![filament_id.to_string(), now],
+        )?;
+        let changed = file.execute(
+            "UPDATE filament_state SET state = 'UNWINDING', updated_at = ?2 WHERE filament_id = ?1 AND state = 'IDLE'",
+            params![filament_id.to_string(), now],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Return the filament to `IDLE` after a walk finishes.
+    pub fn finish_unwind(&self, filament_id: FilamentId) -> Result<(), DbError> {
+        self.file(filament_id)?.execute(
+            "UPDATE filament_state SET state = 'IDLE', updated_at = ?2 WHERE filament_id = ?1",
+            params![filament_id.to_string(), now_secs()],
+        )?;
+        Ok(())
+    }
+
+    pub fn is_unwinding(&self, filament_id: FilamentId) -> Result<bool, DbError> {
+        Ok(self.state(filament_id)? == "UNWINDING")
+    }
+
+    fn state(&self, filament_id: FilamentId) -> Result<String, DbError> {
+        let state: Option<String> = self
+            .file(filament_id)?
+            .query_row(
+                "SELECT state FROM filament_state WHERE filament_id = ?1",
+                params![filament_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(state.unwrap_or_else(|| "IDLE".into()))
     }
 
     /// Open or create the registry at `path` in WAL mode. Filament files go
@@ -812,6 +858,12 @@ fn create_schema(conn: &Connection) -> Result<(), DbError> {
             BEGIN
                 SELECT RAISE(ABORT, 'filament_controls entries are immutable');
             END;
+
+            CREATE TABLE IF NOT EXISTS filament_state (
+                filament_id TEXT PRIMARY KEY REFERENCES filaments(filament_id),
+                state TEXT NOT NULL CHECK (state IN ('IDLE', 'UNWINDING')),
+                updated_at INTEGER NOT NULL
+            );
             "#,
         )?;
     Ok(())
@@ -837,9 +889,14 @@ impl ParcaiDb {
             upsert,
             params![id, credential_id, filament_handle_hash, agent_id_label, now],
         )?;
-        self.file(filament_id)?.execute(
+        let file = self.file(filament_id)?;
+        file.execute(
             upsert,
             params![id, credential_id, filament_handle_hash, agent_id_label, now],
+        )?;
+        file.execute(
+            "INSERT OR IGNORE INTO filament_state (filament_id, state, updated_at) VALUES (?1, 'IDLE', ?2)",
+            params![id, now],
         )?;
         Ok(())
     }
