@@ -1,0 +1,252 @@
+//! Bundled provider spec for the self-hosted AWS API MCP Server's `call_aws`
+//! tool (owner 2026-11-07). `call_aws` takes AWS CLI command strings, one or
+//! a batch, so the spec classifies each command, not the tool.
+
+use serde_json::Value;
+
+/// What the spec knows about one `call_aws` request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallClass {
+    /// Every command only reads.
+    Observe,
+    /// One `aws ec2 run-instances` in one region. `--client-token` carries
+    /// the idempotency token; the inverse is `terminate-instances`.
+    RunInstances,
+    /// Anything else, including batches and `--region *` with a write.
+    Pivot,
+}
+
+/// Classify the `arguments` of a `call_aws` tool call.
+pub fn classify(arguments: &Value) -> CallClass {
+    let commands: Vec<&str> = match arguments.get("cli_command") {
+        Some(Value::String(command)) => vec![command],
+        Some(Value::Array(commands)) => match commands.iter().map(Value::as_str).collect() {
+            Some(commands) => commands,
+            None => return CallClass::Pivot,
+        },
+        _ => return CallClass::Pivot,
+    };
+    let Some(parsed) = commands
+        .iter()
+        .map(|command| Command::parse(command))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return CallClass::Pivot;
+    };
+    if parsed.iter().all(Command::reads) {
+        return CallClass::Observe;
+    }
+    match parsed.as_slice() {
+        [command]
+            if command.service == "ec2"
+                && command.operation == "run-instances"
+                && !command.every_region()
+                && command.volumes_end_with_instance() =>
+        {
+            CallClass::RunInstances
+        }
+        _ => CallClass::Pivot,
+    }
+}
+
+/// `arguments` with the runtime's `--client-token`, replacing any the agent set.
+/// `arguments` must classify as [`CallClass::RunInstances`].
+pub fn stamp_client_token(arguments: &Value, token: &str) -> Value {
+    let mut words = single(arguments).words;
+    let mut kept = Vec::with_capacity(words.len() + 2);
+    let mut drained = words.drain(..);
+    while let Some(word) = drained.next() {
+        if word == "--client-token" {
+            drained.next();
+        } else if !word.starts_with("--client-token=") {
+            kept.push(word);
+        }
+    }
+    kept.extend(["--client-token".to_string(), token.to_string()]);
+    cli_command(&kept)
+}
+
+/// The `call_aws` arguments that find what a run-instances with `token` started.
+pub fn probe_arguments(arguments: &Value, token: &str) -> Value {
+    let mut words = words(&[
+        "aws",
+        "ec2",
+        "describe-instances",
+        "--filters",
+        &format!("Name=client-token,Values={token}"),
+    ]);
+    words.extend(single(arguments).region_words());
+    cli_command(&words)
+}
+
+/// The `call_aws` arguments that terminate the instances in `response`, the
+/// API JSON of run-instances or of the probe. `None` if it names none.
+pub fn inverse_arguments(arguments: &Value, response: &Value) -> Option<Value> {
+    let started = response.get("Instances").into_iter().chain(
+        response
+            .get("Reservations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|reservation| reservation.get("Instances")),
+    );
+    let ids: Vec<String> = started
+        .filter_map(Value::as_array)
+        .flatten()
+        .filter_map(|instance| instance.get("InstanceId")?.as_str().map(str::to_string))
+        .collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut words = words(&["aws", "ec2", "terminate-instances", "--instance-ids"]);
+    words.extend(ids);
+    words.extend(single(arguments).region_words());
+    Some(cli_command(&words))
+}
+
+fn single(arguments: &Value) -> Command {
+    let command = match arguments.get("cli_command") {
+        Some(Value::Array(commands)) => commands.first(),
+        other => other,
+    };
+    command
+        .and_then(Value::as_str)
+        .and_then(Command::parse)
+        .expect("a call classified as RunInstances")
+}
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|word| word.to_string()).collect()
+}
+
+fn cli_command(words: &[String]) -> Value {
+    let quoted: Vec<String> = words.iter().map(|word| quote(word)).collect();
+    serde_json::json!({ "cli_command": quoted.join(" ") })
+}
+
+fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@+%".contains(c));
+    if plain {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// One `aws <service> <operation> ...` command.
+struct Command {
+    service: String,
+    operation: String,
+    words: Vec<String>,
+}
+
+impl Command {
+    fn parse(command: &str) -> Option<Self> {
+        let words = split_words(command)?;
+        match words.as_slice() {
+            [aws, service, operation, ..] if aws == "aws" && !operation.starts_with('-') => {
+                Some(Self {
+                    service: service.clone(),
+                    operation: operation.clone(),
+                    words,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn reads(&self) -> bool {
+        ["describe-", "list-", "get-"]
+            .iter()
+            .any(|prefix| self.operation.starts_with(prefix))
+    }
+
+    /// Every `--block-device-mappings` value is inline JSON and each EBS
+    /// volume in it says `DeleteOnTermination: true`, so terminate-instances
+    /// removes it too. Volumes the AMI itself maps are not visible here.
+    fn volumes_end_with_instance(&self) -> bool {
+        self.values("--block-device-mappings").iter().all(|value| {
+            let Ok(Value::Array(mappings)) = serde_json::from_str::<Value>(value) else {
+                return false;
+            };
+            mappings.iter().all(|mapping| match mapping.get("Ebs") {
+                None => true,
+                Some(ebs) => ebs.get("DeleteOnTermination") == Some(&Value::Bool(true)),
+            })
+        })
+    }
+
+    /// Every value given for `flag`, as `flag value` or `flag=value`.
+    fn values(&self, flag: &str) -> Vec<String> {
+        let equals = format!("{flag}=");
+        self.words
+            .iter()
+            .enumerate()
+            .filter_map(|(i, word)| match word.strip_prefix(&equals) {
+                Some(value) => Some(value.to_string()),
+                None if word == flag => Some(self.words.get(i + 1).cloned().unwrap_or_default()),
+                None => None,
+            })
+            .collect()
+    }
+
+    /// `--region <name>` as given, or nothing for the server's default region.
+    fn region_words(&self) -> Vec<String> {
+        let region = self.words.iter().enumerate().find_map(|(i, word)| {
+            match word.strip_prefix("--region=") {
+                Some(region) => Some(region.to_string()),
+                None if word == "--region" => self.words.get(i + 1).cloned(),
+                None => None,
+            }
+        });
+        region
+            .map(|region| vec!["--region".to_string(), region])
+            .unwrap_or_default()
+    }
+
+    /// `--region *`: the server runs the command once per enabled region.
+    fn every_region(&self) -> bool {
+        self.words
+            .windows(2)
+            .any(|pair| pair[0] == "--region" && pair[1] == "*")
+            || self.words.iter().any(|word| word == "--region=*")
+    }
+}
+
+/// Split like a POSIX shell without expansion. `None` for an unterminated quote.
+fn split_words(command: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word: Option<String> = None;
+    let mut chars = command.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => words.extend(word.take()),
+            '\'' => {
+                let current = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => current.push(c),
+                    }
+                }
+            }
+            '"' => {
+                let current = word.get_or_insert_with(String::new);
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => current.push(chars.next()?),
+                        c => current.push(c),
+                    }
+                }
+            }
+            '\\' => word.get_or_insert_with(String::new).push(chars.next()?),
+            c => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    Some(words)
+}
