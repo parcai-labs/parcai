@@ -131,6 +131,9 @@ pub fn conflict_reply(id: &Value) -> String {
 /// JSON-RPC code for a call on a severed filament. Matches the adapter's refusal.
 pub const SEVERED_CODE: i32 = -32001;
 
+/// JSON-RPC code for a call on a filament whose file says `UNWINDING`.
+pub const UNWINDING_CODE: i32 = -32002;
+
 /// Reply to every headerless request once the anonymous filament is severed.
 pub const ANONYMOUS_SEVERED_MESSAGE: &str = "Parcai Error: Anonymous filament was severed by an operator.\nRestart the proxy ('parcai stop && parcai spin') or pass 'X-Parcai-Filament: <id>' to execute.";
 
@@ -362,6 +365,7 @@ pub struct Gateway {
     router: Mutex<FilamentRouter>,
     forward: Mutex<Option<Forward>>,
     in_flight: AtomicUsize,
+    database: Option<std::path::PathBuf>,
 }
 
 impl Gateway {
@@ -371,7 +375,14 @@ impl Gateway {
             router: Mutex::new(FilamentRouter::new(idle)),
             forward: Mutex::new(Some(forward)),
             in_flight: AtomicUsize::new(0),
+            database: None,
         }
+    }
+
+    /// Refuse tool calls on filaments that `PARCAI_DB` says are `UNWINDING`.
+    pub fn with_database(mut self, database: impl AsRef<std::path::Path>) -> Self {
+        self.database = Some(database.as_ref().to_path_buf());
+        self
     }
 
     /// `header` is the `X-Parcai-Filament` value. `None` means 202 with no body.
@@ -410,6 +421,13 @@ impl Gateway {
                 {
                     eprintln!("parcai: anonymous filament {filament_id}");
                 }
+                if let Some(refusal) = self.refuse_unwinding(&id, &scope) {
+                    self.router
+                        .lock()
+                        .expect("router")
+                        .finish(&scope, Instant::now());
+                    return Some(refusal);
+                }
                 let message = with_scope(&message, &scope);
                 let result = match self.forward.lock().expect("forward").as_mut() {
                     Some(forward) => forward(downstream, &message),
@@ -421,6 +439,43 @@ impl Gateway {
                     .finish(&scope, Instant::now());
                 Some(result.unwrap_or_else(|error| error_reply(&id, -32603, &error)))
             }
+        }
+    }
+
+    /// The -32002 reply if the step log says this call's filament is
+    /// `UNWINDING`. Reads only: a filament with no file yet is not unwinding.
+    fn refuse_unwinding(&self, id: &Value, scope: &Scope) -> Option<String> {
+        let database = self.database.as_deref()?;
+        let check = || -> Result<Option<FilamentId>, crate::db::DbError> {
+            if !database.exists() {
+                return Ok(None);
+            }
+            let log = crate::db::ParcaiDb::open_readonly(database)?;
+            let filament_id = match scope {
+                Scope::Anonymous { filament_id, .. } => Some(*filament_id),
+                Scope::Header(value) => match FilamentId::parse(value) {
+                    Ok(filament_id) => Some(filament_id),
+                    Err(_) => {
+                        log.filament_for_label(&format!("{}{value}", crate::mcp::HEADER_LABEL))?
+                    }
+                },
+            };
+            let Some(filament_id) = filament_id else {
+                return Ok(None);
+            };
+            if !crate::db::filament_file(database, filament_id).exists() {
+                return Ok(None);
+            }
+            Ok(log.is_unwinding(filament_id)?.then_some(filament_id))
+        };
+        match check() {
+            Ok(None) => None,
+            Ok(Some(filament_id)) => Some(error_reply(
+                id,
+                UNWINDING_CODE,
+                &format!("Parcai Error: filament {filament_id} is UNWINDING. Tool calls on it are refused until the unwind finishes."),
+            )),
+            Err(error) => Some(error_reply(id, -32603, &error.to_string())),
         }
     }
 
@@ -493,18 +548,19 @@ pub fn spin_socket_path(database: &std::path::Path) -> std::path::PathBuf {
 
 /// `parcai spin`: bind 127.0.0.1, start the adapters, answer `stop` and
 /// `sever` on `socket`, serve until `stop`, then close the adapters after the
-/// last call in flight.
+/// last call in flight. Calls on a filament `database` marks `UNWINDING` are refused.
 pub fn spin(
     port: u16,
     idle: Duration,
     stop: Arc<AtomicBool>,
     socket: std::path::PathBuf,
+    database: &std::path::Path,
 ) -> Result<(), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|error| format!("127.0.0.1:{port}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let (proxy, forward) = start_downstreams()?;
-    let gateway = Arc::new(Gateway::new(proxy, idle, forward));
+    let gateway = Arc::new(Gateway::new(proxy, idle, forward).with_database(database));
     let control = Arc::clone(&gateway);
     let stopper = Arc::clone(&stop);
     crate::control::listen_in_background(socket, move |line| {

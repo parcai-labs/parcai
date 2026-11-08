@@ -20,7 +20,7 @@ use crate::unwind::{unwind_filament, UnwindReport, UnwindRequest};
 
 /// Stored label prefix for header values that are not runtime ids, so a
 /// header label cannot match a filament this host labeled itself.
-const HEADER_LABEL: &str = "header:";
+pub const HEADER_LABEL: &str = "header:";
 
 /// A label maps back to its first filament, so a severed label stays severed.
 const SEVERED_MESSAGE: &str =

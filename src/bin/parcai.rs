@@ -146,7 +146,7 @@ fn run_spin(database: &std::path::Path, port: Option<u16>) -> ExitCode {
         });
     });
 
-    let result = agent_runtime::proxy::spin(port, idle, stop, socket.clone());
+    let result = agent_runtime::proxy::spin(port, idle, stop, socket.clone(), database);
     let _ = std::fs::remove_file(&socket);
     match result {
         Ok(()) => ExitCode::SUCCESS,

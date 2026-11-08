@@ -225,3 +225,84 @@ fn initialize_during_a_running_anonymous_call_gets_the_conflict_error() {
     assert_eq!(held.join().unwrap().0, 200);
     handle.join().unwrap();
 }
+
+#[test]
+fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
+    // ADR-007, owner 2026-11-05 and 2026-11-07: tool calls are refused only
+    // for the filament whose own file says UNWINDING, and parcai spin does the
+    // refusing, not the adapter. Setup: a real PARCAI_DB with a labeled
+    // filament, a UUID filament, and the anonymous filament, all UNWINDING.
+    // Success: a call naming each of them gets -32002 and never reaches the
+    // downstream; once one finishes unwinding its calls go through again; a
+    // new label with no filament yet goes through.
+    use agent_runtime::{FilamentId, ParcaiDb};
+
+    let dir = std::env::temp_dir().join(format!("parcai_spin_unwinding_{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let db = ParcaiDb::open(&db_path).unwrap();
+    let labeled = FilamentId::new();
+    db.ensure_filament(labeled, "mcp", None, Some("header:deploy-1"))
+        .unwrap();
+    let named = FilamentId::new();
+    db.ensure_filament(named, "mcp", None, None).unwrap();
+
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&forwarded);
+    let mut proxy = Proxy::new();
+    proxy.learn(
+        0,
+        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+    );
+    let gateway = Gateway::new(
+        proxy,
+        Duration::from_secs(60),
+        Box::new(move |_downstream, message| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_str(message).unwrap();
+            Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let first: Value = serde_json::from_str(&gateway.handle(&call(1), None).unwrap()).unwrap();
+    let anonymous = FilamentId::parse(
+        first["result"]["meta"]["parcai/filament_id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    db.ensure_filament(anonymous, "mcp", None, Some("anonymous"))
+        .unwrap();
+    for filament in [labeled, named, anonymous] {
+        assert!(db.begin_unwind(filament).unwrap());
+    }
+
+    let named_header = named.to_string();
+    for (id, header, filament) in [
+        (2, Some("deploy-1"), labeled),
+        (3, Some(named_header.as_str()), named),
+        (4, None, anonymous),
+    ] {
+        let reply: Value =
+            serde_json::from_str(&gateway.handle(&call(id), header).unwrap()).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32002, "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap();
+        assert!(message.contains(&filament.to_string()), "{message}");
+        assert!(message.contains("UNWINDING"), "{message}");
+    }
+    assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+
+    db.finish_unwind(named).unwrap();
+    let reply: Value =
+        serde_json::from_str(&gateway.handle(&call(5), Some(&named_header)).unwrap()).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    let reply: Value =
+        serde_json::from_str(&gateway.handle(&call(6), Some("fresh-label")).unwrap()).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+    assert_eq!(forwarded.load(Ordering::SeqCst), 3);
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
+}
