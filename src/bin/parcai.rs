@@ -14,7 +14,7 @@ use agent_runtime::cli::{help_text, parse_cli, sever_preview};
 use agent_runtime::control::{ask, ControlCommand};
 use agent_runtime::hashing::FilamentId;
 use agent_runtime::proxy::spin_socket_path;
-use agent_runtime::{confirmed, plan_unwind, CliCommand, ParcaiDb};
+use agent_runtime::{confirmed, plan_unwind, AbortOutcome, CliCommand, ParcaiDb};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -91,6 +91,7 @@ fn main() -> ExitCode {
                 },
             )
         }
+        CliCommand::AbortUnwind { filament_id } => abort_unwind(&database, &filament_id),
         CliCommand::Sever { filament_id } => {
             let Ok(filament_id) = FilamentId::parse(&filament_id) else {
                 eprintln!("filament_id is not a runtime id");
@@ -109,6 +110,48 @@ fn main() -> ExitCode {
                 println!("{reply}");
             }
             print_reply(&database, &ControlCommand::Sever { filament_id })
+        }
+    }
+}
+
+fn abort_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
+    let missing = || {
+        eprintln!("Filament {filament_id} does not exist.");
+        ExitCode::from(1)
+    };
+    let Ok(id) = FilamentId::parse(filament_id) else {
+        return missing();
+    };
+    if !database.exists() {
+        eprintln!("PARCAI_DB: no step log at {}", database.display());
+        return ExitCode::from(1);
+    }
+    let log = match ParcaiDb::open(database) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("PARCAI_DB: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match log.request_abort(id) {
+        Ok(AbortOutcome::NoSuchFilament) => missing(),
+        Ok(AbortOutcome::NotUnwinding) => {
+            eprintln!("Filament {filament_id} is not unwinding.");
+            ExitCode::from(1)
+        }
+        Ok(AbortOutcome::Requested) => {
+            println!(
+                "Abort requested for {filament_id}. The unwind stops after the step in flight."
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(AbortOutcome::ResetDeadWalk) => {
+            println!("No unwind was running for {filament_id}. It is IDLE now.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("PARCAI_DB: {error}");
+            ExitCode::from(1)
         }
     }
 }

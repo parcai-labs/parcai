@@ -4,9 +4,9 @@ use std::cell::RefCell;
 
 use agent_runtime::unwind::spawn_unwind;
 use agent_runtime::{
-    canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, CompensationHandle,
-    DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass, PolicyOutcome,
-    ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, UnwindRequest,
+    canonical_json, dispatch, unwind_filament, AbortOutcome, ActionTarget, AdapterError,
+    CompensationHandle, DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass,
+    PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, UnwindRequest,
     VerifiedEnvelope,
 };
 use serde_json::{json, Value};
@@ -344,6 +344,8 @@ struct GatedInverses {
     gate: std::sync::mpsc::Receiver<()>,
     sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     fail: bool,
+    /// Told each time an inverse starts, before it waits at the gate.
+    entered: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl ResourceAdapter for GatedInverses {
@@ -363,6 +365,9 @@ impl ResourceAdapter for GatedInverses {
     }
 
     fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        if let Some(entered) = &self.entered {
+            let _ = entered.send(());
+        }
         let _ = self.gate.recv();
         if self.fail {
             return Err(AdapterError::Execution {
@@ -423,6 +428,7 @@ fn unwind_returns_once_unwinding_is_committed_and_finishes_in_the_background() {
             gate,
             sent: sent.clone(),
             fail: false,
+            entered: None,
         },
         ParcaiDb::open(&db).unwrap(),
         filament_id,
@@ -439,6 +445,7 @@ fn unwind_returns_once_unwinding_is_committed_and_finishes_in_the_background() {
             gate: idle_gate,
             sent: sent.clone(),
             fail: false,
+            entered: None,
         },
         ParcaiDb::open(&db).unwrap(),
         filament_id,
@@ -480,6 +487,7 @@ fn an_unwind_whose_inverse_fails_leaves_the_filament_unwinding() {
         gate,
         sent: sent.clone(),
         fail: true,
+        entered: None,
     };
 
     let first = unwind_filament(&failing, &mut log, filament_id, UnwindRequest::keep(None));
@@ -490,6 +498,125 @@ fn an_unwind_whose_inverse_fails_leaves_the_filament_unwinding() {
     let refused = format!("{:?}", second.expect_err("second unwind refused"));
     assert!(refused.contains("UNWINDING"), "{refused}");
     assert!(adapter.undos.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn abort_finishes_the_undo_in_flight_then_stops_before_the_next() {
+    // Owner 2026-11-08: `parcai unwind <id> --abort` is a graceful halt. The
+    // request is written to the filament file, and the walk reads it only
+    // between steps. Setup: an instance, then a DNS record. The unwind is
+    // inside the DNS undo when the abort arrives from another connection.
+    // Success: the DNS undo finishes and is recorded, the instance is not
+    // terminated, the report says aborted, and the file is IDLE. A later
+    // unwind is not stopped by the old request and terminates the instance.
+    let (dir, mut log, filament_id, adapter) = open_log("abort");
+    let db = dir.join("steps.db");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
+    drop(log);
+
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    let (entered, inside) = std::sync::mpsc::channel();
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let walk = spawn_unwind(
+        GatedInverses {
+            gate,
+            sent: sent.clone(),
+            fail: false,
+            entered: Some(entered),
+        },
+        ParcaiDb::open(&db).unwrap(),
+        filament_id,
+        UnwindRequest::keep(None),
+    )
+    .unwrap();
+
+    inside.recv().unwrap();
+    let operator = ParcaiDb::open(&db).unwrap();
+    assert_eq!(
+        operator.request_abort(filament_id).unwrap(),
+        AbortOutcome::Requested
+    );
+    open_gate.send(()).unwrap();
+    let report = walk.join().unwrap().unwrap();
+
+    assert_eq!(inverses(&report), vec!["delete_dns_record"]);
+    assert!(report.aborted);
+    assert_eq!(*sent.lock().unwrap(), vec!["delete_dns_record"]);
+    assert!(!operator.is_unwinding(filament_id).unwrap());
+
+    let (closed, gate) = std::sync::mpsc::channel();
+    drop(closed);
+    let mut log = ParcaiDb::open(&db).unwrap();
+    let again = unwind_filament(
+        &GatedInverses {
+            gate,
+            sent: sent.clone(),
+            fail: false,
+            entered: None,
+        },
+        &mut log,
+        filament_id,
+        UnwindRequest::keep(None),
+    )
+    .unwrap();
+    assert_eq!(inverses(&again), vec!["terminate_instances"]);
+    assert!(!again.aborted);
+    drop(operator);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn abort_names_a_missing_or_idle_filament_and_resets_a_dead_walk() {
+    // Owner 2026-11-08: --abort only acts on a filament that is unwinding.
+    // Setup: an id that was never issued, an IDLE filament, and the same
+    // filament after an unwind whose inverse failed, which leaves it
+    // UNWINDING with no walk running. Success: the first two are refused
+    // with their own answers; the dead walk is reset to IDLE.
+    let (dir, mut log, filament_id, adapter) = open_log("abort-answers");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+
+    assert_eq!(
+        log.request_abort(FilamentId::new()).unwrap(),
+        AbortOutcome::NoSuchFilament
+    );
+    assert_eq!(
+        log.request_abort(filament_id).unwrap(),
+        AbortOutcome::NotUnwinding
+    );
+
+    let (closed, gate) = std::sync::mpsc::channel();
+    drop(closed);
+    let failing = GatedInverses {
+        gate,
+        sent: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        fail: true,
+        entered: None,
+    };
+    assert!(unwind_filament(&failing, &mut log, filament_id, UnwindRequest::keep(None)).is_err());
+    assert!(log.is_unwinding(filament_id).unwrap());
+
+    assert_eq!(
+        log.request_abort(filament_id).unwrap(),
+        AbortOutcome::ResetDeadWalk
+    );
+    assert!(!log.is_unwinding(filament_id).unwrap());
+
+    // A walker killed outright (kill -9, out of memory, container restart)
+    // leaves its row and UNWINDING behind, but the OS releases its walk lock.
+    // Setup: commit UNWINDING without taking the lock. Success: the walk is
+    // treated as dead even though this process (which wrote the row) is alive.
+    assert!(log.begin_unwind(filament_id).unwrap());
+    assert_eq!(
+        log.request_abort(filament_id).unwrap(),
+        AbortOutcome::ResetDeadWalk
+    );
+    assert!(!log.is_unwinding(filament_id).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

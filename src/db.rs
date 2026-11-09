@@ -281,6 +281,27 @@ pub struct FilamentSummary {
     pub state: String,
 }
 
+/// What `parcai unwind <filament_id> --abort` found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortOutcome {
+    NoSuchFilament,
+    NotUnwinding,
+    /// The running walk stops after the step in flight.
+    Requested,
+    /// The filament said `UNWINDING` but no walk was running. It is `IDLE` now.
+    ResetDeadWalk,
+}
+
+/// Held by a running walk. The OS releases the lock when the holder exits,
+/// however it exits, so a lock that can be taken means no walk is alive.
+/// An in-memory step log has no lock file and is never shared across processes.
+pub struct WalkLock(#[allow(dead_code)] Option<std::fs::File>);
+
+/// `filaments/<filament_id>.walk.lock` beside the filament file.
+pub fn walk_lock_file(database: &Path, filament_id: FilamentId) -> PathBuf {
+    filament_file(database, filament_id).with_extension("walk.lock")
+}
+
 /// One compensation row an unwind may undo or stop on.
 pub struct UnwindRow {
     pub step_id: u64,
@@ -455,16 +476,99 @@ impl ParcaiDb {
             "UPDATE filament_state SET state = 'UNWINDING', updated_at = ?2 WHERE filament_id = ?1 AND state = 'IDLE'",
             params![filament_id.to_string(), now],
         )?;
+        if changed == 1 {
+            file.execute(
+                "INSERT OR REPLACE INTO unwind_walk (filament_id, started_at, abort_requested_at) VALUES (?1, ?2, NULL)",
+                params![filament_id.to_string(), now],
+            )?;
+        }
         Ok(changed == 1)
     }
 
-    /// Return the filament to `IDLE` after a walk finishes.
+    /// Return the filament to `IDLE` after a walk finishes or is aborted.
     pub fn finish_unwind(&self, filament_id: FilamentId) -> Result<(), DbError> {
-        self.file(filament_id)?.execute(
+        let file = self.file(filament_id)?;
+        file.execute(
             "UPDATE filament_state SET state = 'IDLE', updated_at = ?2 WHERE filament_id = ?1",
             params![filament_id.to_string(), now_secs()],
         )?;
+        file.execute(
+            "DELETE FROM unwind_walk WHERE filament_id = ?1",
+            params![filament_id.to_string()],
+        )?;
         Ok(())
+    }
+
+    /// A walk that failed: no walk is running, and the filament stays `UNWINDING`.
+    pub fn abandon_walk(&self, filament_id: FilamentId) -> Result<(), DbError> {
+        self.file(filament_id)?.execute(
+            "DELETE FROM unwind_walk WHERE filament_id = ?1",
+            params![filament_id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Whether `parcai unwind --abort` asked the running walk to stop.
+    pub fn abort_requested(&self, filament_id: FilamentId) -> Result<bool, DbError> {
+        let requested: Option<Option<i64>> = self
+            .file(filament_id)?
+            .query_row(
+                "SELECT abort_requested_at FROM unwind_walk WHERE filament_id = ?1",
+                params![filament_id.to_string()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(matches!(requested, Some(Some(_))))
+    }
+
+    /// Ask the running walk to stop after the step in flight. A filament left
+    /// `UNWINDING` with no live walk is moved to `IDLE` here instead.
+    pub fn request_abort(&self, filament_id: FilamentId) -> Result<AbortOutcome, DbError> {
+        if !self.filament_exists(filament_id)? {
+            return Ok(AbortOutcome::NoSuchFilament);
+        }
+        if !self.is_unwinding(filament_id)? {
+            return Ok(AbortOutcome::NotUnwinding);
+        }
+        match self.lock_walk(filament_id)? {
+            None => {
+                self.file(filament_id)?.execute(
+                    "INSERT INTO unwind_walk (filament_id, started_at, abort_requested_at) VALUES (?1, ?2, ?2)
+                     ON CONFLICT(filament_id) DO UPDATE SET abort_requested_at = excluded.abort_requested_at",
+                    params![filament_id.to_string(), now_secs()],
+                )?;
+                Ok(AbortOutcome::Requested)
+            }
+            Some(_dead) => {
+                self.finish_unwind(filament_id)?;
+                Ok(AbortOutcome::ResetDeadWalk)
+            }
+        }
+    }
+
+    /// Take this filament's walk lock without waiting. `None` means a live
+    /// walk holds it. Take it before `begin_unwind` and hold it for the walk.
+    pub fn lock_walk(&self, filament_id: FilamentId) -> Result<Option<WalkLock>, DbError> {
+        let Some(database) = &self.database else {
+            return Ok(Some(WalkLock(None)));
+        };
+        let path = walk_lock_file(database, filament_id);
+        let io =
+            |error: std::io::Error| DbError::InvalidData(format!("{}: {error}", path.display()));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(io)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(WalkLock(Some(file)))),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(error)) => Err(io(error)),
+        }
     }
 
     pub fn is_unwinding(&self, filament_id: FilamentId) -> Result<bool, DbError> {
@@ -863,6 +967,16 @@ fn create_schema(conn: &Connection) -> Result<(), DbError> {
                 filament_id TEXT PRIMARY KEY REFERENCES filaments(filament_id),
                 state TEXT NOT NULL CHECK (state IN ('IDLE', 'UNWINDING')),
                 updated_at INTEGER NOT NULL
+            );
+
+            -- The walk that is running, if any. Removed when the walk ends,
+            -- including when it fails. `abort_requested_at` is set by
+            -- `parcai unwind --abort` and read between steps. Whether the walk
+            -- is alive is the walk lock file, not this row.
+            CREATE TABLE IF NOT EXISTS unwind_walk (
+                filament_id TEXT PRIMARY KEY REFERENCES filaments(filament_id),
+                started_at INTEGER NOT NULL,
+                abort_requested_at INTEGER
             );
             "#,
         )?;

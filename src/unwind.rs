@@ -6,7 +6,7 @@
 //! every Pivot.
 
 use crate::adapter::{AdapterError, CompensationHandle, DispatchEnvelope, ResourceAdapter};
-use crate::db::{DbError, ParcaiDb};
+use crate::db::{DbError, ParcaiDb, WalkLock};
 use crate::dispatch::dispatch;
 use crate::hashing::{FilamentId, StepId};
 
@@ -50,6 +50,8 @@ pub struct UnwindReport {
     pub undone: Vec<CompensationHandle>,
     /// The Pivot step that stopped the walk. `None` when the walk finished.
     pub halted_at: Option<u64>,
+    /// `parcai unwind --abort` stopped the walk between steps.
+    pub aborted: bool,
 }
 
 /// The line the operator sees before an unwind, and whether it waits for `y`.
@@ -109,8 +111,8 @@ pub fn unwind_filament<A>(
 where
     A: ResourceAdapter + ?Sized,
 {
-    begin(log, filament_id)?;
-    walk(adapter, log, filament_id, request)
+    let lock = begin(log, filament_id)?;
+    walk(adapter, log, filament_id, request, lock)
 }
 
 /// Commit `UNWINDING`, then return while the walk runs on its own thread.
@@ -123,22 +125,47 @@ pub fn spawn_unwind<A>(
 where
     A: ResourceAdapter + Send + 'static,
 {
-    begin(&log, filament_id)?;
+    let lock = begin(&log, filament_id)?;
     Ok(std::thread::spawn(move || {
-        walk(&adapter, &mut log, filament_id, request)
+        walk(&adapter, &mut log, filament_id, request, lock)
     }))
 }
 
-fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<(), AdapterError> {
+/// Take the walk lock, then commit `UNWINDING`. In that order, a filament
+/// that says `UNWINDING` with its lock free has no walk alive.
+fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<WalkLock, AdapterError> {
+    let already = || AdapterError::CompensationNotRecorded {
+        detail: format!("filament {filament_id} is already UNWINDING"),
+    };
+    let lock = log
+        .lock_walk(filament_id)
+        .map_err(log_error)?
+        .ok_or_else(already)?;
     if !log.begin_unwind(filament_id).map_err(log_error)? {
-        return Err(AdapterError::CompensationNotRecorded {
-            detail: format!("filament {filament_id} is already UNWINDING"),
-        });
+        return Err(already());
     }
-    Ok(())
+    Ok(lock)
 }
 
+/// The lock is released when this returns, after the filament file is updated.
 fn walk<A>(
+    adapter: &A,
+    log: &mut ParcaiDb,
+    filament_id: FilamentId,
+    request: UnwindRequest,
+    _lock: WalkLock,
+) -> Result<UnwindReport, AdapterError>
+where
+    A: ResourceAdapter + ?Sized,
+{
+    let result = walk_steps(adapter, log, filament_id, request);
+    if result.is_err() {
+        let _ = log.abandon_walk(filament_id);
+    }
+    result
+}
+
+fn walk_steps<A>(
     adapter: &A,
     log: &mut ParcaiDb,
     filament_id: FilamentId,
@@ -152,7 +179,12 @@ where
         .map_err(log_error)?;
     let mut undone = Vec::new();
     let mut halted_at = None;
+    let mut aborted = false;
     for action in classify(rows, &request.pivots) {
+        if log.abort_requested(filament_id).map_err(log_error)? {
+            aborted = true;
+            break;
+        }
         match action {
             Walk::Halt(row) => {
                 halted_at = Some(row.step_id);
@@ -185,7 +217,11 @@ where
         }
     }
     log.finish_unwind(filament_id).map_err(log_error)?;
-    Ok(UnwindReport { undone, halted_at })
+    Ok(UnwindReport {
+        undone,
+        halted_at,
+        aborted,
+    })
 }
 
 enum Walk {

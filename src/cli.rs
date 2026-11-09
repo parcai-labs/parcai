@@ -24,6 +24,10 @@ pub enum CliCommand {
         keep_step: Option<u64>,
         pivots: PivotPass,
     },
+    /// Stop a running unwind after the step in flight.
+    AbortUnwind {
+        filament_id: String,
+    },
     Sever {
         filament_id: String,
     },
@@ -156,6 +160,7 @@ Commands:
   fila                                       List filaments and their undo counts.
   trace <filament_id>                        List every step of one filament.
   unwind <filament_id> [step] [--force-all]  Undo the steps after <step>, newest first.
+  unwind <filament_id> --abort               Stop a running unwind after the current step.
   sever <filament_id>                        Refuse further tool calls. Undoes nothing.
   help [command]                             Show this list, or one command's page.
 
@@ -226,11 +231,16 @@ and that Pivot and every older step are kept.
                step back to the newest Pivot.
   --force-all  Do not stop at Pivots. Every step that has an undo is undone;
                Pivots are left as they are.
+  --abort      Stop an unwind that is running. The undo in flight finishes
+               and is recorded; no further step is undone. Takes no step or
+               other flag. If the filament says UNWINDING but no walk is
+               running (it failed or its process died), it is reset to IDLE.
 
 Examples:
   parcai unwind <filament_id> 3              Keep steps 1-3, undo the rest.
   parcai unwind <filament_id> 3 --force-all  Same, passing every Pivot.
   parcai unwind <filament_id> --force-all    Undo every step that has an undo.
+  parcai unwind <filament_id> --abort        Stop the unwind after the current step.
 ";
 
 const SEVER: &str = "\
@@ -263,9 +273,18 @@ fn parse_unwind<'a>(
         .next()
         .ok_or("usage: parcai unwind <filament_id> [step] [--force-all]")?
         .to_string();
+    let rest: Vec<&str> = args.collect();
+    if rest.contains(&"--abort") {
+        if rest != ["--abort"] {
+            return Err(
+                "--abort takes only a filament id: parcai unwind <filament_id> --abort".into(),
+            );
+        }
+        return Ok(CliCommand::AbortUnwind { filament_id });
+    }
     let mut keep_step = None;
     let mut force_all = false;
-    for token in args.by_ref() {
+    for token in rest {
         if token == "--force-all" {
             if force_all {
                 return Err("pass --force-all once".into());
@@ -450,6 +469,28 @@ mod tests {
             let error = parse_cli(&args(spelling)).unwrap_err();
             assert!(error.contains("parcai help"), "{spelling:?}: {error}");
         }
+    }
+
+    #[test]
+    fn unwind_abort_takes_only_a_filament_id() {
+        // Owner 2026-11-08: `parcai unwind <filament_id> --abort` stops a walk
+        // that is running. Setup: the bare form and forms that mix it with a
+        // step or --force-all. Success: the bare form parses to AbortUnwind;
+        // the mixed forms are errors; the unwind help page explains --abort.
+        assert_eq!(
+            parse_cli(&args("unwind run-1 --abort")),
+            Ok(CliCommand::AbortUnwind {
+                filament_id: "run-1".into()
+            })
+        );
+        for mixed in [
+            "unwind run-1 3 --abort",
+            "unwind run-1 --abort --force-all",
+            "unwind run-1 --abort --abort",
+        ] {
+            assert!(parse_cli(&args(mixed)).is_err(), "{mixed:?}");
+        }
+        assert!(help_text(Some("unwind")).unwrap().contains("--abort"));
     }
 
     #[test]
