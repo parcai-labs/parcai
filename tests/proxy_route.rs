@@ -6,8 +6,8 @@
 
 use std::time::{Duration, Instant};
 
-use agent_runtime::hashing::FilamentId;
-use agent_runtime::proxy::{conflict_reply, FilamentRouter, Proxy, Route, Scope};
+use parcai::hashing::FilamentId;
+use parcai::proxy::{conflict_reply, FilamentRouter, Proxy, Route, Scope};
 
 #[test]
 fn parcai_routes_a_tool_to_the_downstream_that_listed_it() {

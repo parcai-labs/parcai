@@ -10,11 +10,11 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use agent_runtime::cli::{help_text, parse_cli, sever_preview};
-use agent_runtime::control::{ask, ControlCommand};
-use agent_runtime::hashing::FilamentId;
-use agent_runtime::proxy::spin_socket_path;
-use agent_runtime::{confirmed, plan_unwind, AbortOutcome, CliCommand, ParcaiDb};
+use parcai::cli::{help_text, parse_cli, sever_preview};
+use parcai::control::{ask, ControlCommand};
+use parcai::hashing::FilamentId;
+use parcai::proxy::spin_socket_path;
+use parcai::{confirmed, plan_unwind, AbortOutcome, CliCommand, ParcaiDb};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -202,7 +202,7 @@ fn run_spin(database: &std::path::Path, port: Option<u16>) -> ExitCode {
         });
     });
 
-    let result = agent_runtime::proxy::spin(port, idle, stop, socket.clone(), database);
+    let result = parcai::proxy::spin(port, idle, stop, socket.clone(), database);
     let _ = std::fs::remove_file(&socket);
     match result {
         Ok(()) => ExitCode::SUCCESS,

@@ -2,8 +2,8 @@
 
 use std::cell::RefCell;
 
-use agent_runtime::unwind::spawn_unwind;
-use agent_runtime::{
+use parcai::unwind::spawn_unwind;
+use parcai::{
     canonical_json, dispatch, unwind_filament, AbortOutcome, ActionTarget, AdapterError,
     CompensationHandle, DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass,
     PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, UnwindRequest,
@@ -66,13 +66,13 @@ impl ResourceAdapter for WorldAdapter {
         }
     }
 
-    fn verification_probe(&self, envelope: &agent_runtime::DispatchEnvelope) -> ProbeResult {
+    fn verification_probe(&self, envelope: &parcai::DispatchEnvelope) -> ProbeResult {
         ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone())
     }
 
     fn register_compensation(
         &self,
-        envelope: &agent_runtime::DispatchEnvelope,
+        envelope: &parcai::DispatchEnvelope,
     ) -> Result<PendingCompensation, AdapterError> {
         let inverse = match envelope.operation.as_str() {
             "provision_aws_ec2" => "terminate_instances",
@@ -206,15 +206,14 @@ fn irreversible_call_leaves_a_row_the_rewind_can_see() {
     };
     commit(&mut log, &adapter, filament_id, 1, "send_email");
 
-    let status: String =
-        rusqlite::Connection::open(agent_runtime::db::filament_file(&db, filament_id))
-            .unwrap()
-            .query_row(
-                "SELECT status FROM compensations WHERE action_token = 'step-1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
+    let status: String = rusqlite::Connection::open(parcai::db::filament_file(&db, filament_id))
+        .unwrap()
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = 'step-1'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
     assert_eq!(status, "IRREVERSIBLE");
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -232,7 +231,7 @@ fn open_log(label: &str) -> (std::path::PathBuf, ParcaiDb, FilamentId, WorldAdap
     (dir, log, filament_id, adapter)
 }
 
-fn inverses(report: &agent_runtime::UnwindReport) -> Vec<&str> {
+fn inverses(report: &parcai::UnwindReport) -> Vec<&str> {
     report
         .undone
         .iter()
@@ -291,7 +290,7 @@ fn force_all_passes_every_pivot_without_inventing_an_undo() {
         vec!["delete_dns_record", "terminate_instances"]
     );
     assert_eq!(report.halted_at, None);
-    let bypassed: Option<i64> = rusqlite::Connection::open(agent_runtime::db::filament_file(
+    let bypassed: Option<i64> = rusqlite::Connection::open(parcai::db::filament_file(
         &dir.join("steps.db"),
         filament_id,
     ))
@@ -634,7 +633,7 @@ fn preview_keeps_the_named_step_and_names_the_undo_range() {
     commit(&mut log, &adapter, filament_id, 3, "provision_aws_ec2");
     commit(&mut log, &adapter, filament_id, 4, "create_dns_record");
 
-    let plan = agent_runtime::plan_unwind(&log, filament_id, Some(2), PivotPass::Halt).unwrap();
+    let plan = parcai::plan_unwind(&log, filament_id, Some(2), PivotPass::Halt).unwrap();
 
     assert!(plan.confirm);
     assert_eq!(
@@ -660,7 +659,7 @@ fn preview_stops_at_the_newest_pivot_when_no_step_is_named() {
     commit(&mut log, &adapter, filament_id, 4, "send_email");
     commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
 
-    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
 
     assert!(plan.confirm);
     assert_eq!(
@@ -685,7 +684,7 @@ fn preview_for_force_all_names_the_pivots_it_will_leave() {
     commit(&mut log, &adapter, filament_id, 2, "send_email");
     commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
 
-    let plan = agent_runtime::plan_unwind(&log, filament_id, Some(1), PivotPass::ForceAll).unwrap();
+    let plan = parcai::plan_unwind(&log, filament_id, Some(1), PivotPass::ForceAll).unwrap();
 
     assert!(plan.confirm);
     assert_eq!(
@@ -706,7 +705,7 @@ fn preview_says_nothing_when_the_newest_step_is_a_pivot() {
         .unwrap();
     commit(&mut log, &adapter, filament_id, 1, "send_email");
 
-    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
 
     assert!(!plan.confirm);
     assert_eq!(
@@ -793,7 +792,7 @@ fn preview_names_the_pivot_a_repeated_unwind_passes() {
     commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
     unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
 
-    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
 
     assert!(plan.confirm);
     assert_eq!(

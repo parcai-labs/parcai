@@ -1,7 +1,7 @@
 //! The bundled AWS spec reads `call_aws` command strings (owner 2026-11-07).
 //! No AWS account or MCP server is contacted.
 
-use agent_runtime::adapters::aws_cli::{
+use parcai::adapters::aws_cli::{
     classify, inverse_arguments, probe_arguments, stamp_client_token, CallClass,
 };
 use serde_json::json;

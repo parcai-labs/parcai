@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use agent_runtime::{
+use parcai::{
     dispatch, resolve_resource_urn, stamp_idempotency_token, stamp_standard_http_headers,
     verify_dispatch_invariants, AdapterError, CompensationEntry, CompensationError,
     CompensationHandle, CompensationLog, CompensationStack, CompensationStatus, DispatchEnvelope,
@@ -566,7 +566,7 @@ impl CompensationLog for UnavailableLog {
 
     fn record_irreversible(
         &mut self,
-        mark: &agent_runtime::IrreversibleCompensation,
+        mark: &parcai::IrreversibleCompensation,
     ) -> Result<(), CompensationError> {
         Err(CompensationError::Conflict {
             action_token: mark.action_token.clone(),
@@ -629,7 +629,7 @@ fn irreversible_call_is_dispatched_with_nothing_to_unwind() {
     assert_eq!(adapter.remote.borrow().len(), 1);
     assert!(matches!(
         stack.get("tok-email"),
-        Some(agent_runtime::CompensationEntry::Irreversible(_))
+        Some(parcai::CompensationEntry::Irreversible(_))
     ));
 }
 

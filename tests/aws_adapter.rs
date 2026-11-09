@@ -5,10 +5,10 @@
 
 use std::cell::RefCell;
 
-use agent_runtime::adapters::aws::{
+use parcai::adapters::aws::{
     AwsAdapter, AwsCloud, AwsSettings, StartedInstance, CREATE_DNS, PROVISION,
 };
-use agent_runtime::{
+use parcai::{
     canonical_json, dispatch, unwind_filament, ActionTarget, AdapterError, DispatchEnvelope,
     FilamentId, ParcaiDb, PolicyOutcome, ProbeOutcome, ResourceAdapter, StepId, StepInsert,
     UnwindRequest,
@@ -248,7 +248,7 @@ fn probe_finds_an_instance_by_the_client_token() {
         .cloud()
         .run_instances("t3.micro", "ami-test", "tok-1", None)
         .unwrap();
-    let envelope = agent_runtime::stamp_idempotency_token(
+    let envelope = parcai::stamp_idempotency_token(
         DispatchEnvelope::new("aws", PROVISION, "aws:us-east-1:ec2", json!({})),
         "tok-1",
     )

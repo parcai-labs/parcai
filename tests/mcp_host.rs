@@ -3,9 +3,9 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use agent_runtime::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, StartedInstance};
-use agent_runtime::mcp::ToolHost;
-use agent_runtime::{AdapterError, ParcaiDb};
+use parcai::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, StartedInstance};
+use parcai::mcp::ToolHost;
+use parcai::{AdapterError, ParcaiDb};
 
 #[derive(Default)]
 struct State {
@@ -160,8 +160,8 @@ fn a_start_with_no_calls_leaves_no_filament() {
     .unwrap();
     let listed = reader.list_filaments().unwrap();
     assert_eq!(listed.len(), 1);
-    let only = agent_runtime::hashing::FilamentId::parse(&listed[0].filament_id).unwrap();
-    assert!(agent_runtime::db::filament_file(&db_path, only).exists());
+    let only = parcai::hashing::FilamentId::parse(&listed[0].filament_id).unwrap();
+    assert!(parcai::db::filament_file(&db_path, only).exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -263,7 +263,7 @@ fn parcai_chooses_the_filament_and_steps_count_per_filament() {
     );
     assert!(unknown.contains("unknown filament"));
 
-    host.sever(agent_runtime::hashing::FilamentId::parse(&anonymous).unwrap())
+    host.sever(parcai::hashing::FilamentId::parse(&anonymous).unwrap())
         .unwrap();
     assert!(scoped_call(&mut host, "t3.large", &anon_meta).contains("severed"));
     assert_eq!(
@@ -307,7 +307,7 @@ fn a_sever_survives_a_restart_and_a_severed_label_stays_blocked() {
     let mut before = host_of();
     let first = scoped_provision(&mut before, "t3.micro", &deploy_1);
     let filament =
-        agent_runtime::hashing::FilamentId::parse(first["filament_id"].as_str().unwrap()).unwrap();
+        parcai::hashing::FilamentId::parse(first["filament_id"].as_str().unwrap()).unwrap();
     before.sever(filament).unwrap();
     drop(before);
 

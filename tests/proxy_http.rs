@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use agent_runtime::proxy::{serve_http, spin_control, Gateway, Proxy};
+use parcai::proxy::{serve_http, spin_control, Gateway, Proxy};
 use serde_json::{json, Value};
 
 /// A downstream that answers every forwarded call with the `_meta` it got.
@@ -81,7 +81,7 @@ fn a_harness_posts_to_mcp_and_parcai_passes_the_filament_downstream() {
     let minted = body["result"]["meta"]["parcai/filament_id"]
         .as_str()
         .unwrap();
-    assert!(agent_runtime::hashing::FilamentId::parse(minted).is_ok());
+    assert!(parcai::hashing::FilamentId::parse(minted).is_ok());
 
     let (_, body) = send(
         &address,
@@ -235,7 +235,7 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     // Success: a call naming each of them gets -32002 and never reaches the
     // downstream; once one finishes unwinding its calls go through again; a
     // new label with no filament yet goes through.
-    use agent_runtime::{FilamentId, ParcaiDb};
+    use parcai::{FilamentId, ParcaiDb};
 
     let dir = std::env::temp_dir().join(format!("parcai_spin_unwinding_{}", uuid::Uuid::now_v7()));
     std::fs::create_dir_all(&dir).unwrap();

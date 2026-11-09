@@ -5,10 +5,8 @@
 //! Required when enabled: `AWS_REGION`, `AWS_AMI`, `AWS_HOSTED_ZONE_ID`, and
 //! the usual AWS credential variables. Optional: `AWS_SUBNET_ID`.
 
-use agent_runtime::adapters::aws::{
-    AwsAdapter, AwsCloud, AwsSettings, SdkCloud, CREATE_DNS, PROVISION,
-};
-use agent_runtime::{
+use parcai::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, SdkCloud, CREATE_DNS, PROVISION};
+use parcai::{
     canonical_json, dispatch, unwind_filament, ActionTarget, DispatchEnvelope, FilamentId,
     ParcaiDb, PolicyOutcome, ResourceAdapter, StepId, StepInsert,
 };
@@ -90,7 +88,7 @@ fn sandbox_rewind_removes_the_instance_and_dns_record() {
         &adapter,
         &mut log,
         filament_id,
-        agent_runtime::UnwindRequest::keep(None),
+        parcai::UnwindRequest::keep(None),
     )
     .expect("rewind");
     guard.instance_ids.clear();

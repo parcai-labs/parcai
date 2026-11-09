@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::io::{self, BufRead, Write};
 
-use agent_runtime::{
+use parcai::{
     canonical_json, dispatch, ActionTarget, AdapterError, DispatchEnvelope, FilamentId, ParcaiDb,
     PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId,
     StepInsert, VerifiedEnvelope,
@@ -155,7 +155,7 @@ impl ResourceAdapter for DemoAdapter {
         &self,
         pending: &PendingCompensation,
         outcome: &Value,
-    ) -> Result<agent_runtime::CompensationHandle, AdapterError> {
+    ) -> Result<parcai::CompensationHandle, AdapterError> {
         let id = outcome["id"]
             .as_str()
             .ok_or_else(|| AdapterError::CompensationUnresolved {
@@ -163,7 +163,7 @@ impl ResourceAdapter for DemoAdapter {
                 operation: pending.operation.clone(),
                 detail: "provider response has no id".into(),
             })?;
-        Ok(agent_runtime::CompensationHandle {
+        Ok(parcai::CompensationHandle {
             handle_id: pending.action_token.clone(),
             adapter_id: pending.adapter_id.clone(),
             operation: pending.operation.clone(),

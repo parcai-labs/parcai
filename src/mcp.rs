@@ -53,7 +53,7 @@ impl<C: AwsCloud> ToolHost<C> {
             "initialize" => json!({
                 "protocolVersion": "2025-06-18",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-runtime", "version": "0.1.0"}
+                "serverInfo": {"name": "parcai", "version": "0.1.0"}
             }),
             "tools/list" => json!({
                 "tools": [

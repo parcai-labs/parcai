@@ -1,12 +1,12 @@
 [package]
-name = "agent-runtime"
+name = "parcai"
 version = "0.1.0"
 edition = "2021"
 description = "OS-level agent runtime: side-effect dispatch, recovery, and provider SPI"
 license = "MIT"
 
 [lib]
-name = "agent_runtime"
+name = "parcai"
 path = "src/lib.rs"
 
 [[bin]]

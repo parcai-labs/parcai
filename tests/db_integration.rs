@@ -9,7 +9,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agent_runtime::{
+use parcai::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DbError, DispatchEnvelope,
     DuplicateMatch, FilamentId, ParcaiDb, PendingCompensation, PolicyOutcome, ProbeOutcome,
@@ -109,8 +109,7 @@ fn on_disk_sqlite_step_log_end_to_end() {
     // that a later identical call is reported as a committed duplicate.
     // Setup: temp file, mock Stripe-like adapter, one charge.
     // Success: file exists, step is COMMITTED, duplicate check returns that receipt.
-    let temp_dir =
-        std::env::temp_dir().join(format!("agent_runtime_test_{}", uuid::Uuid::now_v7()));
+    let temp_dir = std::env::temp_dir().join(format!("parcai_test_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
 
@@ -255,7 +254,7 @@ fn dispatch_inject_failure_discards_compensation_in_sqlite() {
     };
     assert!(matches!(
         log.resolve(handle),
-        Err(agent_runtime::CompensationError::NotPending { .. })
+        Err(parcai::CompensationError::NotPending { .. })
     ));
 }
 
@@ -383,7 +382,7 @@ fn dispatch_writes_pending_before_execute_then_committed() {
     // Setup: on-disk SQLite so execute() can open a second connection and read
     // the row. The test does not call record_pending_step or commit_step.
     // Success: during execute the row is PENDING; after dispatch it is COMMITTED.
-    let temp_dir = std::env::temp_dir().join(format!("agent_runtime_tdd_{}", uuid::Uuid::now_v7()));
+    let temp_dir = std::env::temp_dir().join(format!("parcai_tdd_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
 
@@ -604,7 +603,7 @@ fn a_sever_is_its_own_append_only_row_and_is_not_a_step() {
     // with no steps, severed, then the file reopened. Success: it reads as
     // severed after reopening, its step count is still 0, a second filament is
     // not severed, and the sever row can be neither deleted nor edited.
-    let dir = std::env::temp_dir().join(format!("agent_runtime_sever_{}", uuid::Uuid::now_v7()));
+    let dir = std::env::temp_dir().join(format!("parcai_sever_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("parcai.db");
     let severed = FilamentId::new();
@@ -621,8 +620,7 @@ fn a_sever_is_its_own_append_only_row_and_is_not_a_step() {
     assert!(!log.is_severed(other).unwrap());
     assert_eq!(log.last_step(severed).unwrap(), 0);
 
-    let raw =
-        rusqlite::Connection::open(agent_runtime::db::filament_file(&db_path, severed)).unwrap();
+    let raw = rusqlite::Connection::open(parcai::db::filament_file(&db_path, severed)).unwrap();
     assert!(raw.execute("DELETE FROM filament_controls", []).is_err());
     assert!(raw
         .execute("UPDATE filament_controls SET kind = 'mend'", [])
@@ -648,7 +646,7 @@ fn insert<'a>(
     }
 }
 
-fn split_target(args: &agent_runtime::CanonicalArgs) -> ActionTarget<'_> {
+fn split_target(args: &parcai::CanonicalArgs) -> ActionTarget<'_> {
     ActionTarget {
         adapter_id: "aws",
         operation: "provision_aws_ec2",
@@ -734,8 +732,8 @@ fn each_filament_has_its_own_file_and_the_registry_spans_them() {
     }
     drop(log);
 
-    let file_a = agent_runtime::db::filament_file(&db_path, a);
-    let file_b = agent_runtime::db::filament_file(&db_path, b);
+    let file_a = parcai::db::filament_file(&db_path, a);
+    let file_b = parcai::db::filament_file(&db_path, b);
     assert_eq!(file_a, dir.join("filaments").join(format!("{a}.db")));
     assert_eq!(count(&file_a, "SELECT COUNT(*) FROM steps"), 1);
     assert_eq!(
@@ -794,7 +792,7 @@ fn the_registry_index_is_repaired_from_the_filament_files_on_open() {
         )
         .unwrap();
     }
-    let file_a = agent_runtime::db::filament_file(&db_path, a);
+    let file_a = parcai::db::filament_file(&db_path, a);
     rusqlite::Connection::open(&file_a)
         .unwrap()
         .execute(
@@ -882,7 +880,7 @@ fn unwinding_is_a_committed_state_in_the_filament_file() {
     assert_eq!(listed[0].state, "UNWINDING");
     assert_eq!(
         count(
-            &agent_runtime::db::filament_file(&db_path, filament_id),
+            &parcai::db::filament_file(&db_path, filament_id),
             "SELECT COUNT(*) FROM filament_state WHERE state = 'UNWINDING'"
         ),
         1
@@ -896,8 +894,7 @@ fn unwinding_is_a_committed_state_in_the_filament_file() {
 }
 
 fn open_lost_response_log(label: &str) -> (ParcaiDb, FilamentId) {
-    let temp_dir =
-        std::env::temp_dir().join(format!("agent_runtime_{label}_{}", uuid::Uuid::now_v7()));
+    let temp_dir = std::env::temp_dir().join(format!("parcai_{label}_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let log = ParcaiDb::open(temp_dir.join("step_log.db")).unwrap();
     let filament_id = FilamentId::new();
@@ -911,7 +908,7 @@ fn dispatch_lost_response(
     log: &mut ParcaiDb,
     filament_id: FilamentId,
     token: &str,
-) -> agent_runtime::Dispatched {
+) -> parcai::Dispatched {
     let args = canonical_json(r#"{"amount": 2500, "currency": "usd"}"#).unwrap();
     let target = ActionTarget {
         adapter_id: "stripe",
@@ -1038,10 +1035,8 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
     // Setup: both sends fail without applying, and both probes confirm absence.
     // Success: stop after one same-token retry, audit each send/probe, persist
     // FAILED and DISCARDED, and leave no compensation to roll back.
-    let temp_dir = std::env::temp_dir().join(format!(
-        "agent_runtime_double_absent_{}",
-        uuid::Uuid::now_v7()
-    ));
+    let temp_dir =
+        std::env::temp_dir().join(format!("parcai_double_absent_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
     let mut log = ParcaiDb::open(&db_path).unwrap();
@@ -1083,8 +1078,7 @@ fn lost_response_double_absent_fails_and_discards_compensation() {
         ]
     );
     let reader =
-        rusqlite::Connection::open(agent_runtime::db::filament_file(&db_path, filament_id))
-            .unwrap();
+        rusqlite::Connection::open(parcai::db::filament_file(&db_path, filament_id)).unwrap();
     let status: String = reader
         .query_row(
             "SELECT status FROM compensations WHERE action_token = ?1",

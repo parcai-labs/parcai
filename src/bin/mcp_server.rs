@@ -7,13 +7,13 @@ use std::io::{self, BufRead, Write};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use agent_runtime::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, SdkCloud};
-use agent_runtime::control::{
+use parcai::adapters::aws::{AwsAdapter, AwsCloud, AwsSettings, SdkCloud};
+use parcai::control::{
     decode_control, encode_error, encode_report, encode_severed, listen, socket_path,
     ControlCommand,
 };
-use agent_runtime::mcp::ToolHost;
-use agent_runtime::ParcaiDb;
+use parcai::mcp::ToolHost;
+use parcai::ParcaiDb;
 
 fn main() {
     let settings = AwsSettings::from_env().expect("AWS_REGION, AWS_AMI, and AWS_HOSTED_ZONE_ID");

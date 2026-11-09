@@ -144,7 +144,7 @@ impl DispatchEnvelope {
 /// envelope's identity or token.
 ///
 /// ```compile_fail
-/// use agent_runtime::{DispatchEnvelope, VerifiedEnvelope};
+/// use parcai::{DispatchEnvelope, VerifiedEnvelope};
 /// let envelope = DispatchEnvelope::new("p", "op", "ref", Default::default());
 /// let _ = VerifiedEnvelope(envelope);
 /// ```
