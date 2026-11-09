@@ -672,7 +672,7 @@ fn each_filament_has_its_own_file_and_the_registry_spans_them() {
     // credential, then B's file is moved away. Success: each step is in its
     // own filament file and not in the registry; while A's identical call is
     // PENDING, B's is refused as in flight; after A commits, the duplicate
-    // lookup returns A's receipt; `fila` and the step dump span both; and with
+    // lookup returns A's receipt; `filaments` and the step dump span both; and with
     // B's file gone, A's step, compensation, and unwind reads still work.
     let dir = std::env::temp_dir().join(format!("parcai_split_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&dir).unwrap();
@@ -859,7 +859,7 @@ fn unwinding_is_a_committed_state_in_the_filament_file() {
     // start a second walk. Setup: two separate connections to one PARCAI_DB
     // and one filament. Success: a new filament is IDLE; the first connection
     // moves it to UNWINDING; the second connection sees UNWINDING, cannot
-    // begin, and `fila` shows UNWINDING; after finish it is IDLE and can begin
+    // begin, and `filaments` shows UNWINDING; after finish it is IDLE and can begin
     // again. The row is in the filament file.
     let dir = std::env::temp_dir().join(format!("parcai_state_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&dir).unwrap();

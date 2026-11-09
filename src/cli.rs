@@ -38,7 +38,17 @@ pub enum CliCommand {
 }
 
 /// Every command `parcai help <command>` has a page for.
-pub const COMMANDS: [&str; 7] = ["spin", "stop", "fila", "trace", "unwind", "sever", "help"];
+/// `fila` is the short alias for `filaments`.
+pub const COMMANDS: [&str; 8] = [
+    "spin",
+    "stop",
+    "filaments",
+    "fila",
+    "trace",
+    "unwind",
+    "sever",
+    "help",
+];
 
 /// Parse `parcai` arguments, not including the program name.
 pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
@@ -71,9 +81,9 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
     let mut args = words.into_iter().peekable();
     let command = args.next().ok_or("no command")?;
     match command {
-        "fila" => {
+        "filaments" | "fila" => {
             if args.next().is_some() {
-                return Err("parcai fila takes no arguments".into());
+                return Err(format!("parcai {command} takes no arguments"));
             }
             Ok(CliCommand::Filaments)
         }
@@ -139,7 +149,7 @@ pub fn help_text(topic: Option<&str>) -> Result<String, String> {
         None => OVERVIEW,
         Some("spin") => SPIN,
         Some("stop") => STOP,
-        Some("fila") => FILA,
+        Some("filaments" | "fila") => FILAMENTS,
         Some("trace") => TRACE,
         Some("unwind") => UNWIND,
         Some("sever") => SEVER,
@@ -157,7 +167,7 @@ Usage: parcai <command> [arguments]
 Commands:
   spin [--port N]                            Run the MCP proxy in the foreground.
   stop                                       Ask the running proxy to finish its calls and exit.
-  fila                                       List filaments and their undo counts.
+  filaments                                  List filaments and their undo counts (alias: fila).
   trace <filament_id>                        List every step of one filament.
   unwind <filament_id> [step] [--force-all]  Undo the steps after <step>, newest first.
   unwind <filament_id> --abort               Stop a running unwind after the current step.
@@ -200,11 +210,13 @@ Asks the running `parcai spin` for this PARCAI_DB to finish calls in flight and
 exit. Takes no arguments.
 ";
 
-const FILA: &str = "\
-Usage: parcai fila
+const FILAMENTS: &str = "\
+Usage: parcai filaments
+       parcai fila
 
 Lists every filament in PARCAI_DB: id, created, last active, resolved, undone
-(compensated), and Pivot (irreversible) counts. Takes no arguments.
+(compensated), and Pivot (irreversible) counts. Takes no arguments. `fila` is a
+short alias for `filaments`.
 ";
 
 const TRACE: &str = "\
@@ -469,6 +481,33 @@ mod tests {
             let error = parse_cli(&args(spelling)).unwrap_err();
             assert!(error.contains("parcai help"), "{spelling:?}: {error}");
         }
+    }
+
+    #[test]
+    fn filaments_is_the_main_name_and_fila_is_its_alias() {
+        // Owner 2026-11-08: `parcai filaments` is the main name, `parcai fila`
+        // stays as a short alias. Setup: both spellings, their help pages, and
+        // the overview. Success: both list filaments, `help fila` opens the
+        // filaments page, and the overview lists `filaments` and names the alias.
+        assert_eq!(parse_cli(&args("filaments")), Ok(CliCommand::Filaments));
+        assert_eq!(parse_cli(&args("fila")), Ok(CliCommand::Filaments));
+        assert!(parse_cli(&args("filaments extra")).is_err());
+        assert_eq!(
+            help_text(Some("fila")).unwrap(),
+            help_text(Some("filaments")).unwrap()
+        );
+        assert!(help_text(Some("filaments"))
+            .unwrap()
+            .starts_with("Usage: parcai filaments"));
+        let overview = help_text(None).unwrap();
+        assert!(overview.contains("\n  filaments "));
+        assert!(overview.contains("alias: fila"));
+        assert_eq!(
+            parse_cli(&args("fila --help")),
+            Ok(CliCommand::Help {
+                topic: Some("fila".into())
+            })
+        );
     }
 
     #[test]

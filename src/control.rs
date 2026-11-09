@@ -1,7 +1,7 @@
 //! Line protocol between `parcai unwind` / `parcai sever` and `mcp-server`.
 //!
 //! The server owns the provider adapter. The CLI sends one JSON object and
-//! reads one JSON reply. `fila` and `trace` do not use this socket.
+//! reads one JSON reply. `filaments` and `trace` do not use this socket.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

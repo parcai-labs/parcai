@@ -268,7 +268,7 @@ pub struct StepAttemptRecord {
     pub created_at: i64,
 }
 
-/// One row of `parcai fila`. Lease fields are not included.
+/// One row of `parcai filaments`. Lease fields are not included.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilamentSummary {
     pub filament_id: String,
