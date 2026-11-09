@@ -27,14 +27,45 @@ pub enum CliCommand {
     Sever {
         filament_id: String,
     },
+    /// Print the overview, or one command's page. Needs no `PARCAI_DB`.
+    Help {
+        topic: Option<String>,
+    },
 }
+
+/// Every command `parcai help <command>` has a page for.
+pub const COMMANDS: [&str; 7] = ["spin", "stop", "fila", "trace", "unwind", "sever", "help"];
 
 /// Parse `parcai` arguments, not including the program name.
 pub fn parse_cli(args: &[String]) -> Result<CliCommand, String> {
-    let mut args = args.iter().map(String::as_str).peekable();
-    let command = args
-        .next()
-        .ok_or("usage: parcai spin | stop | fila | trace | unwind | sever")?;
+    parse_command(args).map_err(|error| format!("{error}\nRun `parcai help` for usage."))
+}
+
+fn parse_command(args: &[String]) -> Result<CliCommand, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        [] | ["help"] | ["--help"] | ["-h"] => return Ok(CliCommand::Help { topic: None }),
+        ["help", topic] => {
+            if !COMMANDS.contains(topic) {
+                return Err(format!("no help for {topic}"));
+            }
+            return Ok(CliCommand::Help {
+                topic: Some(topic.to_string()),
+            });
+        }
+        ["help", ..] => return Err("parcai help takes at most one command".into()),
+        [command, rest @ ..]
+            if COMMANDS.contains(command)
+                && rest.iter().any(|word| matches!(*word, "--help" | "-h")) =>
+        {
+            return Ok(CliCommand::Help {
+                topic: Some(command.to_string()),
+            })
+        }
+        _ => {}
+    }
+    let mut args = words.into_iter().peekable();
+    let command = args.next().ok_or("no command")?;
     match command {
         "fila" => {
             if args.next().is_some() {
@@ -97,6 +128,128 @@ pub fn sever_preview(filament_id: &str) -> String {
         "Stop accepting tool calls for {filament_id}. Steps stay as they are. Enter 'y' to continue or 'n' to abort:"
     )
 }
+
+/// The text `parcai help` prints. `None` is the overview.
+pub fn help_text(topic: Option<&str>) -> Result<String, String> {
+    let page = match topic {
+        None => OVERVIEW,
+        Some("spin") => SPIN,
+        Some("stop") => STOP,
+        Some("fila") => FILA,
+        Some("trace") => TRACE,
+        Some("unwind") => UNWIND,
+        Some("sever") => SEVER,
+        Some("help") => HELP,
+        Some(other) => return Err(format!("no help for {other}\nRun `parcai help` for usage.")),
+    };
+    Ok(page.to_string())
+}
+
+const OVERVIEW: &str = "\
+parcai: operator commands for the Parcai runtime.
+
+Usage: parcai <command> [arguments]
+
+Commands:
+  spin [--port N]                            Run the MCP proxy in the foreground.
+  stop                                       Ask the running proxy to finish its calls and exit.
+  fila                                       List filaments and their undo counts.
+  trace <filament_id>                        List every step of one filament.
+  unwind <filament_id> [step] [--force-all]  Undo the steps after <step>, newest first.
+  sever <filament_id>                        Refuse further tool calls. Undoes nothing.
+  help [command]                             Show this list, or one command's page.
+
+Environment:
+  PARCAI_DB           Path to the step log. Required by every command except help.
+  PARCAI_PORT         Port for spin when --port is not given. Default 8080.
+  PARCAI_IDLE_SECS    Seconds with no call before an unlabeled harness gets a new filament. Default 60.
+  PARCAI_DOWNSTREAMS  Upstream MCP server commands, separated by \";;\". Default: mcp-server beside parcai.
+
+Examples:
+  PARCAI_DB=./parcai.db parcai spin --port 9000
+  parcai trace <filament_id>
+  parcai unwind <filament_id> 3
+
+Run `parcai help <command>` for details.
+";
+
+const SPIN: &str = "\
+Usage: parcai spin [--port N | -p N]
+
+Runs the Parcai MCP proxy on 127.0.0.1 in the foreground. Point the harness at
+http://127.0.0.1:<port>/mcp. Every tool call is recorded in PARCAI_DB before it
+is forwarded upstream.
+
+  --port N, -p N  Port to listen on. Without it: PARCAI_PORT, then 8080.
+
+Ctrl-C finishes calls in flight, then exits. A second Ctrl-C exits at once.
+
+Example:
+  PARCAI_DB=./parcai.db parcai spin --port 9000
+";
+
+const STOP: &str = "\
+Usage: parcai stop
+
+Asks the running `parcai spin` for this PARCAI_DB to finish calls in flight and
+exit. Takes no arguments.
+";
+
+const FILA: &str = "\
+Usage: parcai fila
+
+Lists every filament in PARCAI_DB: id, created, last active, resolved, undone
+(compensated), and Pivot (irreversible) counts. Takes no arguments.
+";
+
+const TRACE: &str = "\
+Usage: parcai trace <filament_id>
+
+Lists every step of one filament: step number, status, operation, resource.
+Step numbers start at 1 and are the numbers `parcai unwind` takes.
+
+Example:
+  parcai trace <filament_id>
+";
+
+const UNWIND: &str = "\
+Usage: parcai unwind <filament_id> [step] [--force-all]
+
+Undoes committed steps newest first. Step <step> and every older step are kept;
+only newer steps are undone. Before anything is sent, parcai prints the steps it
+will undo and waits for `y`.
+
+A Pivot is a step with no undo. The walk stops at the first Pivot it reaches,
+and that Pivot and every older step are kept.
+
+  [step]       Last step to keep. Without it, parcai undoes from the newest
+               step back to the newest Pivot.
+  --force-all  Do not stop at Pivots. Every step that has an undo is undone;
+               Pivots are left as they are.
+
+Examples:
+  parcai unwind <filament_id> 3              Keep steps 1-3, undo the rest.
+  parcai unwind <filament_id> 3 --force-all  Same, passing every Pivot.
+  parcai unwind <filament_id> --force-all    Undo every step that has an undo.
+";
+
+const SEVER: &str = "\
+Usage: parcai sever <filament_id>
+
+Stops the runtime accepting tool calls for this filament. It does not undo any
+step: everything already done stays done. Use `parcai unwind` to undo. Asks for
+`y` first.
+
+Example:
+  parcai sever <filament_id>
+";
+
+const HELP: &str = "\
+Usage: parcai help [command]
+
+Without a command, lists every command. With one, shows that command's page.
+`parcai`, `parcai --help`, and `parcai <command> --help` do the same.
+";
 
 /// `y` continues an unwind. Any other line aborts.
 pub fn confirmed(answer: &str) -> bool {
@@ -227,6 +380,76 @@ mod tests {
             }
         ));
         assert!(parse_cli(&args("unwind run-1 1 --bypass-pivots 4,6")).is_err());
+    }
+
+    #[test]
+    fn help_is_reachable_from_every_spelling() {
+        // Doc §2.12 and the `parcai help` backlog item. Setup: the spellings an
+        // operator might try. Success: no arguments, `help`, `--help`, and `-h`
+        // all ask for the overview; `help unwind` and `unwind --help` ask for
+        // that command's detail; help on a command that does not exist fails.
+        for spelling in ["", "help", "--help", "-h"] {
+            assert_eq!(
+                parse_cli(&args(spelling)),
+                Ok(CliCommand::Help { topic: None }),
+                "{spelling:?}"
+            );
+        }
+        for spelling in ["help unwind", "unwind --help", "unwind -h"] {
+            assert_eq!(
+                parse_cli(&args(spelling)),
+                Ok(CliCommand::Help {
+                    topic: Some("unwind".into())
+                }),
+                "{spelling:?}"
+            );
+        }
+        assert!(parse_cli(&args("help wind")).is_err());
+    }
+
+    #[test]
+    fn help_names_every_command_and_the_unwind_rules() {
+        // Doc §2.12: "Lists the different commands and their arguments, along
+        // with what they do." Setup: the overview and the unwind and sever
+        // pages. Success: the overview names every command and environment
+        // variable; unwind says what it keeps, that it stops at a Pivot, and
+        // --force-all; sever says it does not undo anything.
+        let overview = help_text(None).unwrap();
+        for word in [
+            "spin",
+            "stop",
+            "fila",
+            "trace",
+            "unwind",
+            "sever",
+            "help",
+            "PARCAI_DB",
+            "PARCAI_PORT",
+            "PARCAI_IDLE_SECS",
+            "PARCAI_DOWNSTREAMS",
+        ] {
+            assert!(overview.contains(word), "overview is missing {word}");
+        }
+        let unwind = help_text(Some("unwind")).unwrap();
+        assert!(unwind.contains("--force-all"));
+        assert!(unwind.contains("Pivot"));
+        assert!(unwind.contains("kept"));
+        assert!(!unwind.contains("--bypass-pivots"));
+        let sever = help_text(Some("sever")).unwrap();
+        assert!(sever.contains("does not undo"));
+        for command in COMMANDS {
+            assert!(help_text(Some(command)).is_ok(), "no page for {command}");
+        }
+    }
+
+    #[test]
+    fn a_wrong_command_points_to_help() {
+        // Backlog item: an unknown command or a wrong argument prints the error
+        // plus a pointer to `parcai help`. Success: both errors name it.
+        for spelling in ["wind run-1", "unwind run-1 --keep 2", "trace"] {
+            let error = parse_cli(&args(spelling)).unwrap_err();
+            assert!(error.contains("parcai help"), "{spelling:?}: {error}");
+        }
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use agent_runtime::cli::{parse_cli, sever_preview};
+use agent_runtime::cli::{help_text, parse_cli, sever_preview};
 use agent_runtime::control::{ask, ControlCommand};
 use agent_runtime::hashing::FilamentId;
 use agent_runtime::proxy::spin_socket_path;
@@ -25,12 +25,25 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if let CliCommand::Help { topic } = &command {
+        return match help_text(topic.as_deref()) {
+            Ok(text) => {
+                print!("{text}");
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let Some(database) = env::var_os("PARCAI_DB") else {
         eprintln!("set PARCAI_DB to the runtime database");
         return ExitCode::from(2);
     };
     let database = std::path::PathBuf::from(database);
     match command {
+        CliCommand::Help { .. } => unreachable!("help returns before PARCAI_DB is read"),
         CliCommand::Spin { port } => run_spin(&database, port),
         CliCommand::Stop => print_stop(&database),
         CliCommand::Filaments => print_filaments(&database),
