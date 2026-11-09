@@ -41,7 +41,6 @@ pub fn encode_control(command: &ControlCommand) -> String {
             let pivots = match &request.pivots {
                 PivotPass::Halt => json!("halt"),
                 PivotPass::ForceAll => json!("all"),
-                PivotPass::Only(steps) => json!(steps.iter().copied().collect::<Vec<_>>()),
             };
             json!({
                 "cmd": "unwind",
@@ -77,13 +76,8 @@ pub fn decode_control(line: &str) -> Result<ControlCommand, String> {
             let pivots = match value.get("pivots") {
                 Some(Value::String(text)) if text == "all" => PivotPass::ForceAll,
                 Some(Value::String(text)) if text == "halt" => PivotPass::Halt,
-                Some(Value::Array(steps)) => {
-                    let mut set = std::collections::BTreeSet::new();
-                    for step in steps {
-                        let step = step.as_u64().ok_or("pivot step ids must be numbers")?;
-                        set.insert(step);
-                    }
-                    PivotPass::Only(set)
+                Some(Value::Array(_)) => {
+                    return Err("passing named Pivot steps is not supported; use all".into())
                 }
                 _ => PivotPass::Halt,
             };
@@ -179,24 +173,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_rewind_line_keeps_the_step_and_names_pivots() {
+    fn a_rewind_line_keeps_the_step_and_passes_every_pivot() {
         // The socket carries the same choice the CLI parsed: keep step 2,
-        // and pass only step 4.
+        // and pass every Pivot (--force-all).
         let filament_id = FilamentId::new();
         let line = encode_control(&ControlCommand::Unwind {
             filament_id,
             request: UnwindRequest {
                 keep_through: StepId::new(2),
-                pivots: PivotPass::Only([4].into()),
+                pivots: PivotPass::ForceAll,
             },
         });
         let decoded = decode_control(&line).unwrap();
         match decoded {
             ControlCommand::Unwind { request, .. } => {
                 assert_eq!(request.keep_through.unwrap().get(), 2);
-                assert_eq!(request.pivots, PivotPass::Only([4].into()));
+                assert_eq!(request.pivots, PivotPass::ForceAll);
             }
             other => panic!("expected unwind, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_rewind_line_naming_pivot_steps_is_rejected() {
+        // ADR-007, owner 2026-11-08: --bypass-pivots is dropped everywhere.
+        // Setup: a socket line that names step 4 as the only Pivot to pass.
+        // Success: the runtime refuses the line instead of passing step 4.
+        let line = json!({
+            "cmd": "unwind",
+            "filament_id": FilamentId::new().to_string(),
+            "keep_step": 2,
+            "pivots": [4],
+        })
+        .to_string();
+        assert!(decode_control(&line).is_err());
     }
 }

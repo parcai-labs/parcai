@@ -1593,20 +1593,6 @@ impl ParcaiDb {
         Ok(out)
     }
 
-    /// Step ids in this filament that have no inverse.
-    pub fn irreversible_steps(&self, filament_id: FilamentId) -> Result<Vec<u64>, DbError> {
-        let file = self.file(filament_id)?;
-        let mut stmt = file.prepare(
-            "SELECT step_id FROM compensations WHERE filament_id = ?1 AND status = 'IRREVERSIBLE' AND step_id IS NOT NULL",
-        )?;
-        let rows = stmt.query_map(params![filament_id.to_string()], |row| row.get(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
     /// The unwind passed this Pivot and did not invent an undo.
     pub fn mark_bypassed(&self, action_token: &str) -> Result<(), DbError> {
         let changed = self.with_token_file(action_token, |conn| {

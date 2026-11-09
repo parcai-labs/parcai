@@ -307,41 +307,6 @@ fn force_all_passes_every_pivot_without_inventing_an_undo() {
 }
 
 #[test]
-fn bypass_pivots_passes_only_the_named_steps() {
-    // Protects --bypass-pivots. Setup: instance, email, DNS, a second email,
-    // a second DNS record. The operator passes only step 4. Success: both DNS
-    // records are undone, step 4 is marked bypassed, and the walk stops at
-    // step 2 so the instance stays.
-    let (dir, mut log, filament_id, adapter) = open_log("named");
-    log.ensure_filament(filament_id, "demo", None, None)
-        .unwrap();
-    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
-    commit(&mut log, &adapter, filament_id, 2, "send_email");
-    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
-    commit(&mut log, &adapter, filament_id, 4, "send_email");
-    commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
-
-    let report = unwind_filament(
-        &adapter,
-        &mut log,
-        filament_id,
-        UnwindRequest {
-            keep_through: None,
-            pivots: PivotPass::Only([4].into()),
-        },
-    )
-    .unwrap();
-
-    assert_eq!(
-        inverses(&report),
-        vec!["delete_dns_record", "delete_dns_record"]
-    );
-    assert_eq!(report.halted_at, Some(2));
-    assert_eq!(adapter.ec2.borrow().len(), 1);
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
 fn force_all_undoes_every_compensatable_step() {
     // Protects parcai unwind --force-all. Same three steps as the halt test.
     // Success: the DNS record and the instance are gone, and no undo was

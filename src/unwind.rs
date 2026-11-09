@@ -3,9 +3,7 @@
 //! The caller names the last runtime step to keep. Every compensatable step
 //! after that is dispatched through the same guard, newest first. A Pivot
 //! (a committed step with no inverse) stops the walk unless the caller passes
-//! every Pivot or names that step.
-
-use std::collections::BTreeSet;
+//! every Pivot.
 
 use crate::adapter::{AdapterError, CompensationHandle, DispatchEnvelope, ResourceAdapter};
 use crate::db::{DbError, ParcaiDb};
@@ -19,8 +17,6 @@ pub enum PivotPass {
     Halt,
     /// Pass every Pivot. No inverse is invented for them.
     ForceAll,
-    /// Pass only these step ids. Any other Pivot stops the walk.
-    Only(BTreeSet<u64>),
 }
 
 /// What to unwind, and where to stop.
@@ -113,7 +109,7 @@ pub fn unwind_filament<A>(
 where
     A: ResourceAdapter + ?Sized,
 {
-    begin(log, filament_id, &request)?;
+    begin(log, filament_id)?;
     walk(adapter, log, filament_id, request)
 }
 
@@ -127,27 +123,13 @@ pub fn spawn_unwind<A>(
 where
     A: ResourceAdapter + Send + 'static,
 {
-    begin(&log, filament_id, &request)?;
+    begin(&log, filament_id)?;
     Ok(std::thread::spawn(move || {
         walk(&adapter, &mut log, filament_id, request)
     }))
 }
 
-fn begin(
-    log: &ParcaiDb,
-    filament_id: FilamentId,
-    request: &UnwindRequest,
-) -> Result<(), AdapterError> {
-    if let PivotPass::Only(steps) = &request.pivots {
-        let pivots = log.irreversible_steps(filament_id).map_err(log_error)?;
-        for step in steps {
-            if !pivots.contains(step) {
-                return Err(AdapterError::CompensationNotRecorded {
-                    detail: format!("step {step} is not a pivot in this filament"),
-                });
-            }
-        }
-    }
+fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<(), AdapterError> {
     if !log.begin_unwind(filament_id).map_err(log_error)? {
         return Err(AdapterError::CompensationNotRecorded {
             detail: format!("filament {filament_id} is already UNWINDING"),
@@ -219,7 +201,6 @@ fn classify(rows: Vec<crate::db::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
             let pass = match pivots {
                 PivotPass::Halt => false,
                 PivotPass::ForceAll => true,
-                PivotPass::Only(steps) => steps.contains(&row.step_id),
             };
             if pass {
                 actions.push(Walk::Skip(row));
