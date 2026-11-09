@@ -230,23 +230,33 @@ enum Walk {
     Halt(crate::db::UnwindRow),
 }
 
+/// `Halt` stops at the first Pivot met after at least one undo. Pivots met
+/// before the first undo are passed, so repeating the command walks down the
+/// stack one Pivot at a time. If nothing would be undone, the newest Pivot is
+/// reported as the stop and nothing is passed.
 fn classify(rows: Vec<crate::db::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
     let mut actions = Vec::new();
+    let mut undid = false;
     for row in rows {
         if row.status == "IRREVERSIBLE" {
-            let pass = match pivots {
-                PivotPass::Halt => false,
-                PivotPass::ForceAll => true,
-            };
-            if pass {
-                actions.push(Walk::Skip(row));
-            } else {
+            if *pivots == PivotPass::Halt && undid {
                 actions.push(Walk::Halt(row));
                 break;
             }
+            actions.push(Walk::Skip(row));
         } else if row.handle.is_some() {
+            undid = true;
             actions.push(Walk::Undo(row));
         }
+    }
+    if *pivots == PivotPass::Halt && !undid {
+        return actions
+            .into_iter()
+            .find_map(|action| match action {
+                Walk::Skip(row) => Some(vec![Walk::Halt(row)]),
+                _ => None,
+            })
+            .unwrap_or_default();
     }
     actions
 }

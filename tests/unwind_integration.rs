@@ -715,3 +715,92 @@ fn preview_says_nothing_when_the_newest_step_is_a_pivot() {
     );
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn repeating_unwind_all_walks_down_the_stack_one_pivot_at_a_time() {
+    // ADR-007 as amended 2026-11-08: a walk stops at the first Pivot it meets
+    // after undoing at least one step, and passes Pivots it meets before that.
+    // Setup: instance, email, DNS, email, DNS (emails are Pivots). The same
+    // `parcai unwind <id> --all` runs four times. Success: the first call
+    // undoes step 5 and stops at 4; the second passes 4, undoes 3, stops at 2;
+    // the third passes 2 and undoes the instance; the fourth finds nothing.
+    let (dir, mut log, filament_id, adapter) = open_log("chain-all");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 4, "send_email");
+    commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
+
+    let mut all =
+        || unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+    let first = all();
+    assert_eq!(inverses(&first), vec!["delete_dns_record"]);
+    assert_eq!(first.halted_at, Some(4));
+    let second = all();
+    assert_eq!(inverses(&second), vec!["delete_dns_record"]);
+    assert_eq!(second.halted_at, Some(2));
+    let third = all();
+    assert_eq!(inverses(&third), vec!["terminate_instances"]);
+    assert_eq!(third.halted_at, None);
+    let fourth = all();
+    assert!(fourth.undone.is_empty());
+
+    assert!(adapter.ec2.borrow().is_empty());
+    assert!(adapter.dns.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repeating_an_unwind_to_a_step_continues_past_the_pivot_it_stopped_at() {
+    // ADR-007 as amended 2026-11-08: the step form uses the same stopping
+    // rule. Setup: instance, DNS, email, DNS. `parcai unwind <id> 1` runs
+    // twice. Success: the first call undoes step 4 and stops at the email;
+    // the second passes the email and undoes step 2; step 1 stays.
+    let (dir, mut log, filament_id, adapter) = open_log("chain-step");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 3, "send_email");
+    commit(&mut log, &adapter, filament_id, 4, "create_dns_record");
+
+    let keep_one = UnwindRequest::keep(StepId::new(1));
+    let first = unwind_filament(&adapter, &mut log, filament_id, keep_one.clone()).unwrap();
+    assert_eq!(first.halted_at, Some(3));
+    let second = unwind_filament(&adapter, &mut log, filament_id, keep_one).unwrap();
+    assert_eq!(inverses(&second), vec!["delete_dns_record"]);
+    assert_eq!(second.halted_at, None);
+    assert!(adapter.dns.borrow().is_empty());
+    assert_eq!(adapter.ec2.borrow().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_names_the_pivot_a_repeated_unwind_passes() {
+    // ADR-007 as amended 2026-11-08: passing a Pivot is never silent. Setup:
+    // instance, email, DNS, email, DNS, with step 5 already undone. Success:
+    // the line for the next --all names step 4 as left in place, undoes step 3,
+    // stops at step 2, and asks for y.
+    let (dir, mut log, filament_id, adapter) = open_log("preview-pass");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    commit(&mut log, &adapter, filament_id, 2, "send_email");
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+    commit(&mut log, &adapter, filament_id, 4, "send_email");
+    commit(&mut log, &adapter, filament_id, 5, "create_dns_record");
+    unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+
+    let plan = agent_runtime::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+
+    assert!(plan.confirm);
+    assert_eq!(
+        plan.message,
+        format!(
+            "Undo step 3 in {filament_id}, leaving pivots in place (4 send_email). Stop at step 2 send_email (no inverse). Steps 1-2 stay. Enter 'y' to continue or 'n' to abort:"
+        )
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

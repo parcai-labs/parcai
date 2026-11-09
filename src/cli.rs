@@ -169,7 +169,9 @@ Commands:
   stop                                       Ask the running proxy to finish its calls and exit.
   filaments                                  List filaments and their undo counts (alias: fila).
   trace <filament_id>                        List every step of one filament.
-  unwind <filament_id> [step] [--force-all]  Undo the steps after <step>, newest first.
+  unwind <filament_id> <step> [--force]      Undo the steps after <step>, newest first.
+  unwind <filament_id> --all [--force]       Undo the whole filament, newest first.
+  unwind <filament_id> --force-all           Same as --all --force: pass every Pivot.
   unwind <filament_id> --abort               Stop a running unwind after the current step.
   sever <filament_id>                        Refuse further tool calls. Undoes nothing.
   help [command]                             Show this list, or one command's page.
@@ -184,6 +186,7 @@ Examples:
   PARCAI_DB=./parcai.db parcai spin --port 9000
   parcai trace <filament_id>
   parcai unwind <filament_id> 3
+  parcai unwind <filament_id> --all
 
 Run `parcai help <command>` for details.
 ";
@@ -230,29 +233,37 @@ Example:
 ";
 
 const UNWIND: &str = "\
-Usage: parcai unwind <filament_id> [step] [--force-all]
+Usage: parcai unwind <filament_id> <step> [--force]
+       parcai unwind <filament_id> --all [--force]
+       parcai unwind <filament_id> --force-all
+       parcai unwind <filament_id> --abort
 
-Undoes committed steps newest first. Step <step> and every older step are kept;
-only newer steps are undone. Before anything is sent, parcai prints the steps it
-will undo and waits for `y`.
+Undoes committed steps newest first. Name the last step to keep, or pass --all
+for the whole filament; one of the two is required. Before anything is sent,
+parcai prints the steps it will undo and waits for `y`.
 
-A Pivot is a step with no undo. The walk stops at the first Pivot it reaches,
-and that Pivot and every older step are kept.
+A Pivot is a step with no undo; it is never undone. The walk stops at the first
+Pivot it meets after undoing at least one step. Pivots it meets before that are
+left in place, and the preview names them. So running the same command again
+continues past the Pivot it last stopped at, one Pivot at a time.
 
-  [step]       Last step to keep. Without it, parcai undoes from the newest
-               step back to the newest Pivot.
-  --force-all  Do not stop at Pivots. Every step that has an undo is undone;
-               Pivots are left as they are.
+  <step>       Last step to keep. It and every older step are kept; only
+               newer steps are undone.
+  --all        Undo the whole filament.
+  --force      Do not stop at Pivots: undo every step in range that has an
+               undo, and leave each Pivot as it is.
+  --force-all  The same as --all --force.
   --abort      Stop an unwind that is running. The undo in flight finishes
                and is recorded; no further step is undone. Takes no step or
                other flag. If the filament says UNWINDING but no walk is
                running (it failed or its process died), it is reset to IDLE.
 
 Examples:
-  parcai unwind <filament_id> 3              Keep steps 1-3, undo the rest.
-  parcai unwind <filament_id> 3 --force-all  Same, passing every Pivot.
-  parcai unwind <filament_id> --force-all    Undo every step that has an undo.
-  parcai unwind <filament_id> --abort        Stop the unwind after the current step.
+  parcai unwind <filament_id> 3            Keep steps 1-3, undo newer, stop at a Pivot.
+  parcai unwind <filament_id> 3 --force    Keep steps 1-3, undo newer, pass Pivots.
+  parcai unwind <filament_id> --all        Undo the whole filament, stop at a Pivot.
+  parcai unwind <filament_id> --force-all  Undo the whole filament, pass Pivots.
+  parcai unwind <filament_id> --abort      Stop the unwind after the current step.
 ";
 
 const SEVER: &str = "\
@@ -283,7 +294,7 @@ fn parse_unwind<'a>(
 ) -> Result<CliCommand, String> {
     let filament_id = args
         .next()
-        .ok_or("usage: parcai unwind <filament_id> [step] [--force-all]")?
+        .ok_or("usage: parcai unwind <filament_id> (<step> | --all) [--force]")?
         .to_string();
     let rest: Vec<&str> = args.collect();
     if rest.contains(&"--abort") {
@@ -295,38 +306,60 @@ fn parse_unwind<'a>(
         return Ok(CliCommand::AbortUnwind { filament_id });
     }
     let mut keep_step = None;
+    let mut all = false;
+    let mut force = false;
     let mut force_all = false;
     for token in rest {
-        if token == "--force-all" {
-            if force_all {
-                return Err("pass --force-all once".into());
+        let seen = match token {
+            "--all" => std::mem::replace(&mut all, true),
+            "--force" => std::mem::replace(&mut force, true),
+            "--force-all" => std::mem::replace(&mut force_all, true),
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+            _ => {
+                if keep_step.is_some() {
+                    return Err(format!("unexpected argument {token}"));
+                }
+                let step: u64 = token
+                    .parse()
+                    .map_err(|_| format!("step must be a number, got {token}"))?;
+                if step == 0 {
+                    return Err("step ids start at 1".into());
+                }
+                keep_step = Some(step);
+                false
             }
-            force_all = true;
-            continue;
+        };
+        if seen {
+            return Err(format!("pass {token} once"));
         }
-        if token.starts_with("--") {
-            return Err(format!("unknown flag {token}"));
-        }
-        if keep_step.is_some() {
-            return Err(format!("unexpected argument {token}"));
-        }
-        let step: u64 = token
-            .parse()
-            .map_err(|_| format!("step must be a number, got {token}"))?;
-        if step == 0 {
-            return Err("step ids start at 1".into());
-        }
-        keep_step = Some(step);
     }
-    Ok(CliCommand::Unwind {
-        filament_id,
-        keep_step,
-        pivots: if force_all {
-            PivotPass::ForceAll
-        } else {
-            PivotPass::Halt
-        },
-    })
+    if force_all {
+        if keep_step.is_some() {
+            return Err(
+                "--force-all undoes the whole filament; to keep a step, use <step> --force".into(),
+            );
+        }
+        if all || force {
+            return Err("--force-all already means --all --force".into());
+        }
+        all = true;
+        force = true;
+    }
+    match (keep_step, all) {
+        (Some(_), true) => Err("name a step to keep or pass --all, not both".into()),
+        (None, false) => {
+            Err("name the last step to keep, or pass --all to unwind the whole filament".into())
+        }
+        _ => Ok(CliCommand::Unwind {
+            filament_id,
+            keep_step,
+            pivots: if force {
+                PivotPass::ForceAll
+            } else {
+                PivotPass::Halt
+            },
+        }),
+    }
 }
 
 #[cfg(test)]
@@ -380,37 +413,56 @@ mod tests {
     }
 
     #[test]
-    fn force_all_without_a_step_undoes_the_filament() {
-        // --force-all with no step undoes every compensatable step. A bare
-        // filament still stops at the first Pivot. --bypass-pivots is not a command.
-        let all = parse_cli(&args("unwind run-1 1 --force-all")).unwrap();
-        assert!(matches!(
-            all,
-            CliCommand::Unwind {
-                keep_step: Some(1),
-                pivots: PivotPass::ForceAll,
-                ..
-            }
-        ));
-        let open = parse_cli(&args("unwind run-1")).unwrap();
-        assert!(matches!(
-            open,
-            CliCommand::Unwind {
-                keep_step: None,
-                pivots: PivotPass::Halt,
-                ..
-            }
-        ));
-        let whole = parse_cli(&args("unwind run-1 --force-all")).unwrap();
-        assert!(matches!(
-            whole,
-            CliCommand::Unwind {
-                keep_step: None,
-                pivots: PivotPass::ForceAll,
-                ..
-            }
-        ));
-        assert!(parse_cli(&args("unwind run-1 1 --bypass-pivots 4,6")).is_err());
+    fn unwind_names_a_range_and_whether_to_pass_pivots() {
+        // ADR-007 as amended 2026-11-08. Setup: every spelling of the unwind
+        // range (a step or --all) and the Pivot choice (--force). Success:
+        // each valid form parses to its range and Pivot rule; --force-all is
+        // --all --force; a bare filament, a step with --all, a step with
+        // --force-all, --force with no range, and --bypass-pivots are errors.
+        let unwind = |keep_step, pivots| {
+            Ok(CliCommand::Unwind {
+                filament_id: "run-1".into(),
+                keep_step,
+                pivots,
+            })
+        };
+        assert_eq!(
+            parse_cli(&args("unwind run-1 3")),
+            unwind(Some(3), PivotPass::Halt)
+        );
+        assert_eq!(
+            parse_cli(&args("unwind run-1 --all")),
+            unwind(None, PivotPass::Halt)
+        );
+        assert_eq!(
+            parse_cli(&args("unwind run-1 3 --force")),
+            unwind(Some(3), PivotPass::ForceAll)
+        );
+        assert_eq!(
+            parse_cli(&args("unwind run-1 --force-all")),
+            unwind(None, PivotPass::ForceAll)
+        );
+        assert_eq!(
+            parse_cli(&args("unwind run-1 --all --force")),
+            unwind(None, PivotPass::ForceAll)
+        );
+        let bare = parse_cli(&args("unwind run-1")).unwrap_err();
+        assert!(bare.contains("--all"), "{bare}");
+        let step_force_all = parse_cli(&args("unwind run-1 3 --force-all")).unwrap_err();
+        assert!(step_force_all.contains("--force"), "{step_force_all}");
+        for wrong in [
+            "unwind run-1 3 --all",
+            "unwind run-1 --force",
+            "unwind run-1 --all --force-all",
+            "unwind run-1 --all --all",
+            "unwind run-1 1 --bypass-pivots 4,6",
+        ] {
+            assert!(parse_cli(&args(wrong)).is_err(), "{wrong:?}");
+        }
+        let page = help_text(Some("unwind")).unwrap();
+        for flag in ["--all", "--force ", "--force-all", "--abort"] {
+            assert!(page.contains(flag), "unwind page is missing {flag}");
+        }
     }
 
     #[test]
