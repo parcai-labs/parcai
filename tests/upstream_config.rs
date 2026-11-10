@@ -2,7 +2,11 @@
 //! hosted MCP servers to call over HTTPS (owner 2026-11-09). A hosted entry
 //! names where its key comes from, never the key itself.
 
-use parcai::proxy::{authorization, parse_upstreams, KeySource, Upstream};
+use parcai::proxy::{authorization, keychain_error, parse_upstreams, KeySource, Upstream};
+
+fn no_keychain(name: &str) -> Result<String, String> {
+    Err(format!("no keychain in this test ({name})"))
+}
 
 #[test]
 fn downstream_entries_are_local_commands_or_hosted_urls_with_a_key_source() {
@@ -79,15 +83,141 @@ fn the_authorization_header_is_built_from_the_named_variable_at_start() {
         _ => None,
     };
     assert_eq!(
-        authorization(&KeySource::BearerEnv("STRIPE_AGENT_KEY".into()), env).unwrap(),
+        authorization(
+            &KeySource::BearerEnv("STRIPE_AGENT_KEY".into()),
+            env,
+            no_keychain
+        )
+        .unwrap(),
         "Bearer rk_agent_1"
     );
     assert_eq!(
-        authorization(&KeySource::HeaderEnv("ATLASSIAN_AUTH".into()), env).unwrap(),
+        authorization(
+            &KeySource::HeaderEnv("ATLASSIAN_AUTH".into()),
+            env,
+            no_keychain
+        )
+        .unwrap(),
         "Basic dTpw"
     );
     for missing in ["UNSET", "EMPTY"] {
-        let error = authorization(&KeySource::BearerEnv(missing.into()), env).unwrap_err();
+        let error =
+            authorization(&KeySource::BearerEnv(missing.into()), env, no_keychain).unwrap_err();
         assert!(error.contains(missing), "{error}");
     }
+}
+
+#[test]
+fn a_key_can_come_from_the_os_keychain_instead_of_the_environment() {
+    // Owner 2026-11-09: MVP keys come from an environment variable or the OS
+    // keychain. Setup: hosted entries naming a keychain entry, and a stand-in
+    // keychain. Success: bearer_keychain=NAME and header_keychain=NAME parse;
+    // the header is built from the keychain value like the env forms; a
+    // keychain failure is an error naming the entry; an empty name or a
+    // second key source is refused.
+    assert_eq!(
+        parse_upstreams(
+            "https://mcp.stripe.com bearer_keychain=stripe ;; \
+             https://mcp.atlassian.com/v2/mcp header_keychain=atlassian"
+        )
+        .unwrap(),
+        vec![
+            Upstream::Remote {
+                url: "https://mcp.stripe.com".into(),
+                key: Some(KeySource::BearerKeychain("stripe".into())),
+            },
+            Upstream::Remote {
+                url: "https://mcp.atlassian.com/v2/mcp".into(),
+                key: Some(KeySource::HeaderKeychain("atlassian".into())),
+            },
+        ]
+    );
+    for bad in [
+        "https://mcp.stripe.com bearer_keychain=",
+        "https://mcp.stripe.com bearer_keychain=stripe bearer_env=KEY",
+    ] {
+        assert!(parse_upstreams(bad).is_err(), "{bad}");
+    }
+
+    let keychain = |name: &str| match name {
+        "stripe" => Ok("rk_agent_2".to_string()),
+        "atlassian" => Ok("Basic dTpw".to_string()),
+        other => Err(format!("no keychain entry for {other}")),
+    };
+    let env = |_: &str| None;
+    assert_eq!(
+        authorization(&KeySource::BearerKeychain("stripe".into()), env, keychain).unwrap(),
+        "Bearer rk_agent_2"
+    );
+    assert_eq!(
+        authorization(
+            &KeySource::HeaderKeychain("atlassian".into()),
+            env,
+            keychain
+        )
+        .unwrap(),
+        "Basic dTpw"
+    );
+    let error =
+        authorization(&KeySource::BearerKeychain("github".into()), env, keychain).unwrap_err();
+    assert!(error.contains("github"), "{error}");
+}
+
+#[test]
+fn each_upstream_has_its_own_credential_id() {
+    // Owner 2026-11-09: credential_id stops being the fixed label "mcp" and
+    // becomes the upstream's name, so duplicate detection is per account.
+    // Setup: hosted URLs in the forms an agent might configure, and local
+    // commands. Success: a hosted entry uses its host (port and path dropped);
+    // a local entry uses the command's base name; two different hosts stay
+    // distinct. Wiring into the step log waits on the dispatch move.
+    assert_eq!(
+        Upstream::Remote {
+            url: "https://mcp.stripe.com/v1".into(),
+            key: None,
+        }
+        .credential_id(),
+        "mcp.stripe.com"
+    );
+    assert_eq!(
+        Upstream::Remote {
+            url: "http://127.0.0.1:9000/mcp".into(),
+            key: None,
+        }
+        .credential_id(),
+        "127.0.0.1"
+    );
+    assert_eq!(
+        Upstream::Local(vec!["/opt/bin/mcp-server".into()]).credential_id(),
+        "mcp-server"
+    );
+    assert_ne!(
+        Upstream::Remote {
+            url: "https://mcp.stripe.com".into(),
+            key: None,
+        }
+        .credential_id(),
+        Upstream::Remote {
+            url: "https://api.githubcopilot.com/mcp/".into(),
+            key: None,
+        }
+        .credential_id()
+    );
+}
+
+#[test]
+fn a_missing_keychain_points_the_operator_to_environment_variables() {
+    // Owner 2026-11-09: on a machine with no keychain service (for example
+    // Linux CI without a Secret Service daemon) keychain auth must fail with
+    // a clean error, never a panic, and steer the operator to env-var auth.
+    // Setup: the two keyring errors an operator is most likely to hit.
+    // Success: "no store" names the entry and suggests bearer_env /
+    // header_env; "no entry" names the parcai keychain entry that is missing.
+    let no_store = keychain_error(&keyring::Error::NoDefaultStore, "stripe");
+    assert!(no_store.contains("stripe"), "{no_store}");
+    assert!(no_store.contains("bearer_env"), "{no_store}");
+    assert!(no_store.contains("header_env"), "{no_store}");
+    let no_entry = keychain_error(&keyring::Error::NoEntry, "stripe");
+    assert!(no_entry.contains("parcai"), "{no_entry}");
+    assert!(no_entry.contains("stripe"), "{no_entry}");
 }

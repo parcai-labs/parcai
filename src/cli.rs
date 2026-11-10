@@ -181,7 +181,8 @@ Environment:
   PARCAI_PORT         Port for spin when --port is not given. Default 8080.
   PARCAI_IDLE_SECS    Seconds with no call before an unlabeled harness gets a new filament. Default 60.
   PARCAI_DOWNSTREAMS  Upstream MCP servers, separated by \";;\": a command to start, or an https URL
-                      with bearer_env=NAME or header_env=NAME naming the variable that holds its key.
+                      with bearer_env=NAME or header_env=NAME naming the variable that holds its key,
+                      or bearer_keychain=NAME or header_keychain=NAME for OS keychain entry parcai/NAME.
                       Default: mcp-server beside parcai.
 
 Examples:

@@ -149,17 +149,11 @@ Strictly necessary, and why:
 
 - [ ] **Unsolved rewind demos (top priority, owner 2026-10-22):** The LangGraph time-travel case is in `demos/vanilla/vanilla_demo/time_travel.py`. Without the runtime, rewinding to the first step leaves the original instance and DNS record. With the runtime, the same rewind removes them (`unwind_filament`). The `mcp-server` binary hosts EC2, Route 53, and the control socket. The offline LangGraph demo still uses the in-memory adapter. `time_travel_live.py` is the live AWS version. `parcai sever` refuses later tool calls and does not undo (owner 2026-11-02). The full cleanup is `parcai unwind <filament_id> --force-all`. Still open: the runtime half of `demos/vanilla/vanilla_demo/rewind_gap.py`. Without the runtime, a crash leaves all five writes. A Rust teardown test covers one mock run. The five-provider demo still has no runtime.
 - [ ] **Rename compensation pairing column (MVP, owner 2026-10-23):** `compensations.action_token` becomes `idempotency_token`, matching the step row. `undo_idempotency_token` stays the inverse's own token. See Debt-035. Not part of the AWS adapter slice.
-- [ ] **Hosted upstream servers with static keys (MVP, owner 2026-11-09):** `parcai spin` gets a Streamable HTTP client for remote upstream MCP servers (Stripe `mcp.stripe.com`, GitHub `api.githubcopilot.com/mcp/`, Atlassian `mcp.atlassian.com/v2/mcp`). Each remote entry names its URL and where its key comes from: an environment variable (for example `bearer_env=STRIPE_AGENT_KEY`, the pattern Codex's `bearer_token_env_var` uses) or an OS keychain entry. Parcai sends the key as the `Authorization` header.
-  - **Rules:**
-    - No plaintext config file of secrets.
-    - Never forward the harness's own token: the MCP spec forbids passthrough, see the 2026-11-09 session entry.
-    - Local stdio upstreams keep inheriting the environment of `parcai spin`.
-  - **Also in this item:** `credential_id` stops being the fixed label `"mcp"` and becomes the upstream's name, so duplicate detection is per account.
+- [x] **Hosted upstream servers with static keys (MVP, owner 2026-11-09; slices 1–5 built 2026-11-09):** `parcai spin` talks to remote upstream MCP servers over Streamable HTTP (`ureq`) and to local stdio children. Each remote entry names its URL and key source: `bearer_env` / `header_env` or `bearer_keychain` / `header_keychain` (service `parcai`). Parcai sends the key as the `Authorization` header.
+  - **Rules:** no plaintext secrets in config; never forward the harness's token; local children drop other entries' named key variables.
+  - **`Upstream::credential_id`:** hosted → URL host; local → command base name. Step-log wiring waits on the `dispatch` move (`src/mcp.rs` still writes `"mcp"`).
   - **Slack:** OAuth user token only, so the developer's internal Slack app supplies one.
-  - **Estimate:** about 1–2 days, not measured. Nothing built.
-  - **Proposals, not scheduled:**
-    - `parcai connect <provider>` prompts once for a key and stores it in the keychain.
-    - `parcai import` copies keys from the developer's existing MCP client config.
+  - **Proposals, not scheduled:** `parcai connect <provider>`; `parcai import`.
 - [ ] **Single-agent scope with parallel tool calls (MVP, owner 2026-11-09):** The MVP supports one agent per filament. That agent may make overlapping (parallel) tool calls, which LangGraph and the major model APIs do by default (from memory, not checked).
   - Parcai accepts overlapping calls and runs them one at a time. Each gets its own step, token, and probe. Unwind undoes them newest-first in arrival order, which is safe because calls from one turn do not depend on each other.
   - **Suspected bug (inferred from code, not reproduced):** LangChain opens a session with `initialize` for every tool call, and Parcai rejects an `initialize` with `-32000` while an anonymous call is in flight. So two parallel calls without `X-Parcai-Filament` would likely fail on the second.
@@ -1393,30 +1387,18 @@ Log each session on the local calendar date. Work done before 06:00 local time i
   - **No probe and no ghost retry.** Route 53 has no token argument and records have no tag field, so a lost response leaves the step `PENDING` (synthetic-idempotency rule, 2026-11-07).
   - **Inverse can fail later.** Route 53 `DELETE` must match the record exactly, so a record changed after the agent created it makes the inverse fail and the walk stop.
   - The spec is not wired into `dispatch` yet; that is the `dispatch` move.
-  - *Proposal, not acted on:* an agent's Route 53 `DELETE` is also invertible without a prior read, because `DELETE` must state the full record. The inverse is a `CREATE` of the same record sets.
   - **Decision (owner, 18:31 local):** approved as scoped. An agent's own Route 53 `DELETE` stays a Pivot for the MVP; no automatic re-create inverse.
     - Owner's reason: deleting live DNS is high blast radius and should need operator sign-off.
     - Note (agent): Parcai has no sign-off gate in the MVP. A Pivot is dispatched and never undone. Sign-off before it stays in the harness (ADR-007, Debt-036).
-- **Built (18:05 local), uncommitted: hosted upstreams, slice 1 of 5, config parsing.**
-  - **`src/proxy.rs`:**
-    - `Upstream` (`Local(argv)` or `Remote { url, key }`), `KeySource` (`BearerEnv`, `HeaderEnv`), `parse_upstreams`, `authorization`.
-    - **Entry syntax:** `https://mcp.stripe.com bearer_env=STRIPE_AGENT_KEY`. Use `header_env=NAME` for a whole header value such as Atlassian Basic.
-    - **Refused:** an inline key, two key sources, unknown options, and plain `http://` except to loopback.
-    - **Errors** name the variable and never echo a value.
-  - **Not wired yet:** `downstream_commands` and `start_downstreams` are unchanged.
-  - **Tests:** `tests/upstream_config.rs`, three tests. Red (missing items), then green.
-  - **Preflight:** fmt, clippy, and `cargo test` (120 passed) are clean.
-  - **Remaining slices, estimated:**
-    2. HTTP exchange: POST with the `Authorization` header; accept a JSON or `text/event-stream` reply; keep `Mcp-Session-Id` for servers on pre-2026-07-28 protocol versions. Tested against a loopback test server. About half a day. Needs an HTTPS client crate.
-    3. Wire `Upstream` into `start_downstreams`. Each local upstream drops the other upstreams' named key variables from its environment. About 2 hours.
-    4. `keychain=SERVICE` key source. About 2 hours. Needs a keychain crate.
-    5. `credential_id` becomes the upstream's name. About 1 hour. Touches the step log, so it may land with the `dispatch` move.
-  - **Decision (owner, 18:31 local):** slice 1 approved. Commit the preflight-verified work, then do slices 2 to 5 before the `dispatch` move. The agent had recommended the move first, because slices 3 and 5 touch code the move rewrites.
-  - **New crates approved (owner says both are MIT/Apache-2.0; agent to confirm in `Cargo.lock` metadata):**
-    - `ureq`, minimal features (rustls and json only, no cookies).
-    - `keyring`. With no keychain service, for example Linux CI without a secret-service daemon, it must return a clean error that points the operator to `bearer_env` or `header_env`, never a panic.
+- **Built: hosted upstreams, slices 1–5 (owner 2026-11-09).**
+  - **Slice 1 (committed `a32feef`):** config parsing. `Upstream`, `KeySource` (`BearerEnv`, `HeaderEnv`), `parse_upstreams`, `authorization`. Refuses inline keys, dual sources, unknown options, and non-loopback `http://`.
+  - **Slice 2 (committed `c360f4c`):** Streamable HTTP via `ureq` 3.5.1 (`default-features = false`, `rustls` + `json`). `RemoteUpstream::exchange` sends `Authorization`, accepts JSON or `text/event-stream`, keeps `Mcp-Session-Id`. Tests: `tests/upstream_http.rs`.
+  - **Slice 3 (committed `c360f4c`):** `start_upstreams` mixes local and hosted. Local children drop other entries' named key variables. Tests: `tests/upstream_start.rs`.
+  - **Slice 4 (18:45 local, this commit):** `keyring` 4.2.0. `BearerKeychain` / `HeaderKeychain` under service `parcai`. `keychain_error` maps `NoDefaultStore` to an error that steers to `bearer_env` / `header_env` (never a panic). Help text updated. Tests in `tests/upstream_config.rs`.
+  - **Slice 5 (18:45 local, this commit):** `Upstream::credential_id` — hosted uses the URL host; local uses the command base name. Test: `each_upstream_has_its_own_credential_id`. **Not wired into the step log yet:** `src/mcp.rs` still writes `"mcp"`. Wiring waits on the `dispatch` move into `parcai spin`.
+  - **Licenses confirmed:** `ureq` 3.5.1 and `keyring` 4.2.0 are both MIT OR Apache-2.0 (`cargo info`).
+  - **Preflight (18:45):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (127 passed) clean.
 - **Next Actions:**
-  1. Decided 17:11, proposals confirmed 17:36: the three `dispatch`-move questions.
-  2. Done 17:50, uncommitted: Route 53 `CREATE` → `DELETE` in the `call_aws` spec.
-  3. In progress: hosted upstream servers with static keys. Slice 1 of 5 (config parsing) done 18:05, uncommitted. Slices 2 and 4 need owner approval of two new crates.
-  4. Outreach message and interview script draft (backlog, about an hour).
+  1. The `dispatch` move into `parcai spin` (decisions settled 17:11 / 17:36). Wire `credential_id` there; delete `mcp-server` after live AWS and time-travel demos pass under spin.
+  2. Outreach message and interview script draft (backlog, about an hour).
+  3. Parallel-call test (parked until after the other immediate items).

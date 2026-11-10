@@ -276,6 +276,40 @@ pub enum Upstream {
     Remote { url: String, key: Option<KeySource> },
 }
 
+impl Upstream {
+    /// The `credential_id` written on steps for calls to this upstream
+    /// (owner 2026-11-09). Duplicate detection is scoped per account, so two
+    /// Stripe accounts must not share a slot. A hosted entry uses its host;
+    /// a local entry uses the command's base name.
+    pub fn credential_id(&self) -> String {
+        match self {
+            Self::Remote { url, .. } => {
+                let after_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+                let authority = after_scheme.split('/').next().unwrap_or(after_scheme);
+                let host = match authority.strip_prefix('[') {
+                    Some(rest) => rest.split(']').next().unwrap_or(rest),
+                    None => authority.split(':').next().unwrap_or(authority),
+                };
+                if host.is_empty() {
+                    url.clone()
+                } else {
+                    host.to_string()
+                }
+            }
+            Self::Local(argv) => argv
+                .first()
+                .map(|command| {
+                    std::path::Path::new(command)
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or(command)
+                        .to_string()
+                })
+                .unwrap_or_else(|| "local".into()),
+        }
+    }
+}
+
 /// Where a hosted upstream's key comes from. Never the key itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeySource {
@@ -284,7 +318,15 @@ pub enum KeySource {
     /// `header_env=NAME`: send `Authorization: <$NAME>`, for schemes such as
     /// Atlassian's Basic auth.
     HeaderEnv(String),
+    /// `bearer_keychain=NAME`: like `bearer_env`, from the OS keychain entry
+    /// with service `parcai` and user `NAME`.
+    BearerKeychain(String),
+    /// `header_keychain=NAME`: like `header_env`, from that keychain entry.
+    HeaderKeychain(String),
 }
+
+/// OS keychain service name for parcai's upstream keys.
+pub const KEYCHAIN_SERVICE: &str = "parcai";
 
 /// Parse `;;`-separated entries. An entry starting with `https://`, or
 /// `http://` to a loopback host, is hosted; anything else is a command.
@@ -314,11 +356,13 @@ fn parse_upstream(entry: &str) -> Result<Upstream, String> {
     let mut key = None;
     for option in words {
         let source = match option.split_once('=') {
-            Some(("bearer_env", name)) if !name.is_empty() => KeySource::BearerEnv(name.into()),
-            Some(("header_env", name)) if !name.is_empty() => KeySource::HeaderEnv(name.into()),
-            Some(("bearer_env" | "header_env", _)) => return refuse("name the variable"),
+            Some((_, "")) => return refuse("name the variable or keychain entry"),
+            Some(("bearer_env", name)) => KeySource::BearerEnv(name.into()),
+            Some(("header_env", name)) => KeySource::HeaderEnv(name.into()),
+            Some(("bearer_keychain", name)) => KeySource::BearerKeychain(name.into()),
+            Some(("header_keychain", name)) => KeySource::HeaderKeychain(name.into()),
             _ => return refuse(
-                "unknown option; a key comes from bearer_env=NAME or header_env=NAME, never inline",
+                "unknown option; a key comes from bearer_env, header_env, bearer_keychain or header_keychain, never inline",
             ),
         };
         if key.replace(source).is_some() {
@@ -456,20 +500,54 @@ fn reply_in_stream(body: &str, id: &Value) -> Option<String> {
     })
 }
 
-/// The `Authorization` header value for `source`, read through `env` once
-/// at start. Errors name the variable and never echo a value.
+/// The `Authorization` header value for `source`, read through `env` or
+/// `keychain` once at start. Errors name the variable or entry and never
+/// echo a value.
 pub fn authorization(
     source: &KeySource,
     env: impl Fn(&str) -> Option<String>,
+    keychain: impl Fn(&str) -> Result<String, String>,
 ) -> Result<String, String> {
-    let (name, bearer) = match source {
-        KeySource::BearerEnv(name) => (name, true),
-        KeySource::HeaderEnv(name) => (name, false),
+    let (value, bearer) = match source {
+        KeySource::BearerEnv(name) | KeySource::HeaderEnv(name) => {
+            let value = env(name)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| format!("environment variable {name} is unset or empty"))?;
+            (value, matches!(source, KeySource::BearerEnv(_)))
+        }
+        KeySource::BearerKeychain(name) | KeySource::HeaderKeychain(name) => {
+            let value = keychain(name)?;
+            if value.is_empty() {
+                return Err(format!("keychain entry {KEYCHAIN_SERVICE}/{name} is empty"));
+            }
+            (value, matches!(source, KeySource::BearerKeychain(_)))
+        }
     };
-    match env(name) {
-        Some(value) if !value.is_empty() && bearer => Ok(format!("Bearer {value}")),
-        Some(value) if !value.is_empty() => Ok(value),
-        _ => Err(format!("environment variable {name} is unset or empty")),
+    Ok(if bearer {
+        format!("Bearer {value}")
+    } else {
+        value
+    })
+}
+
+/// Read the keychain entry `parcai`/`name`.
+pub fn keychain_secret(name: &str) -> Result<String, String> {
+    keyring::Entry::new(KEYCHAIN_SERVICE, name)
+        .and_then(|entry| entry.get_password())
+        .map_err(|error| keychain_error(&error, name))
+}
+
+/// An operator-facing message for a keychain failure on entry `name`.
+pub fn keychain_error(error: &keyring::Error, name: &str) -> String {
+    match error {
+        keyring::Error::NoDefaultStore => format!(
+            "no OS keychain is available here for {name} (for example Linux without a Secret Service daemon); \
+             use bearer_env=NAME or header_env=NAME instead"
+        ),
+        keyring::Error::NoEntry => {
+            format!("no keychain entry {KEYCHAIN_SERVICE}/{name}")
+        }
+        other => format!("keychain entry {KEYCHAIN_SERVICE}/{name}: {other}"),
     }
 }
 
@@ -588,7 +666,7 @@ pub fn start_upstreams(
             Upstream::Remote { url, key } => {
                 let authorization = key
                     .as_ref()
-                    .map(|key| authorization(key, &env))
+                    .map(|key| authorization(key, &env, keychain_secret))
                     .transpose()
                     .map_err(|error| format!("downstream {url}: {error}"))?;
                 Link::Remote(RemoteUpstream::new(url.clone(), authorization))

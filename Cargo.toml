@@ -25,6 +25,7 @@ path = "src/bin/parcai.rs"
 aws-config = "1.13.0"
 aws-sdk-ec2 = { version = "1.271.0", features = ["behavior-version-latest"] }
 aws-sdk-route53 = { version = "1.130.0", features = ["behavior-version-latest"] }
+keyring = "4.2.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 ryu-js = "1.0.3"
 serde = { version = "1", features = ["derive"] }
