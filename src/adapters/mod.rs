@@ -2,3 +2,4 @@
 
 pub mod aws;
 pub mod aws_cli;
+pub mod upstream;

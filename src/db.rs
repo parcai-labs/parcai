@@ -256,6 +256,32 @@ pub struct StepRecord {
     pub output_json: Option<String>,
 }
 
+/// A read-only call, stored apart from steps (owner 2026-11-09).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObservationRecord {
+    pub filament_id: FilamentId,
+    pub seq: u64,
+    pub after_step_id: u64,
+    pub tool_name: String,
+    pub args_json: String,
+    pub status: String,
+    pub latency_ms: i64,
+    pub result_sha256: String,
+    pub result_bytes: i64,
+}
+
+/// One read stub to append. The sequence is assigned by the database.
+pub struct ObservationInsert<'a> {
+    pub filament_id: FilamentId,
+    pub after_step_id: u64,
+    pub tool_name: &'a str,
+    pub args_json: &'a str,
+    pub status: &'a str,
+    pub latency_ms: i64,
+    pub result_sha256: &'a str,
+    pub result_bytes: i64,
+}
+
 /// Row from the step_attempts table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StepAttemptRecord {
@@ -938,6 +964,24 @@ fn create_schema(conn: &Connection) -> Result<(), DbError> {
                 SELECT RAISE(ABORT, 'compensations is append-only: DELETE not permitted');
             END;
 
+            -- Read-only calls. Not steps, so unwind indexes stay write-only
+            -- (owner 2026-11-09). seq is per filament; after_step_id is the
+            -- last committed step before the read (0 if none).
+            CREATE TABLE IF NOT EXISTS observations (
+                filament_id TEXT NOT NULL,
+                seq INTEGER NOT NULL,
+                after_step_id INTEGER NOT NULL,
+                tool_name TEXT NOT NULL,
+                args_json TEXT NOT NULL,
+                status TEXT NOT NULL,
+                latency_ms INTEGER NOT NULL,
+                result_sha256 TEXT NOT NULL,
+                result_bytes INTEGER NOT NULL,
+                created_at INTEGER NOT NULL,
+                PRIMARY KEY (filament_id, seq),
+                FOREIGN KEY (filament_id) REFERENCES filaments(filament_id)
+            );
+
             -- Operator controls on a filament (sever now; mend post-MVP). Not
             -- steps: they take no step id and unwind never walks them. The
             -- newest row per filament is its current state.
@@ -1061,6 +1105,58 @@ impl ParcaiDb {
             )
             .optional()?;
         Ok(kind.as_deref() == Some("sever"))
+    }
+
+    /// Append a read-only stub. The sequence is the next one in this filament.
+    pub fn record_observation(&self, row: ObservationInsert<'_>) -> Result<u64, DbError> {
+        let file = self.file(row.filament_id)?;
+        let last: Option<i64> = file.query_row(
+            "SELECT MAX(seq) FROM observations WHERE filament_id = ?1",
+            params![row.filament_id.to_string()],
+            |row| row.get(0),
+        )?;
+        let seq = last.unwrap_or(0) as u64 + 1;
+        file.execute(
+            r#"
+            INSERT INTO observations (
+                filament_id, seq, after_step_id, tool_name, args_json, status,
+                latency_ms, result_sha256, result_bytes, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10);
+            "#,
+            params![
+                row.filament_id.to_string(),
+                seq as i64,
+                row.after_step_id as i64,
+                row.tool_name,
+                row.args_json,
+                row.status,
+                row.latency_ms,
+                row.result_sha256,
+                row.result_bytes,
+                now_secs(),
+            ],
+        )?;
+        Ok(seq)
+    }
+
+    /// Every read stub, oldest sequence first.
+    pub fn dump_observations(&self) -> Result<Vec<ObservationRecord>, DbError> {
+        let mut out = Vec::new();
+        for filament_id in self.filament_ids()? {
+            let file = self.file(filament_id)?;
+            let mut stmt = file.prepare(
+                r#"
+                SELECT filament_id, seq, after_step_id, tool_name, args_json, status,
+                       latency_ms, result_sha256, result_bytes
+                FROM observations;
+                "#,
+            )?;
+            for row in stmt.query_map([], row_to_observation)? {
+                out.push(row?);
+            }
+        }
+        out.sort_by_key(|row| (row.filament_id.to_string(), row.seq));
+        Ok(out)
     }
 
     /// Highest step id recorded for this filament, or 0 before its first step.
@@ -1974,6 +2070,20 @@ impl ParcaiDb {
                 action_token: format!("{error}"),
             })?
     }
+}
+
+fn row_to_observation(row: &rusqlite::Row) -> rusqlite::Result<ObservationRecord> {
+    Ok(ObservationRecord {
+        filament_id: parse_filament_id(&row.get::<_, String>(0)?).map_err(to_sqlite_err)?,
+        seq: row.get::<_, i64>(1)? as u64,
+        after_step_id: row.get::<_, i64>(2)? as u64,
+        tool_name: row.get(3)?,
+        args_json: row.get(4)?,
+        status: row.get(5)?,
+        latency_ms: row.get(6)?,
+        result_sha256: row.get(7)?,
+        result_bytes: row.get(8)?,
+    })
 }
 
 fn row_to_step_record(row: &rusqlite::Row) -> rusqlite::Result<StepRecord> {

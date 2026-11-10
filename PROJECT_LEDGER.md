@@ -1398,7 +1398,26 @@ Log each session on the local calendar date. Work done before 06:00 local time i
   - **Slice 5 (18:45 local, this commit):** `Upstream::credential_id` — hosted uses the URL host; local uses the command base name. Test: `each_upstream_has_its_own_credential_id`. **Not wired into the step log yet:** `src/mcp.rs` still writes `"mcp"`. Wiring waits on the `dispatch` move into `parcai spin`.
   - **Licenses confirmed:** `ureq` 3.5.1 and `keyring` 4.2.0 are both MIT OR Apache-2.0 (`cargo info`).
   - **Preflight (18:45):** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (127 passed) clean.
+- **Built (18:55–19:20 local), uncommitted: `dispatch` move slices — `UpstreamAdapter` + Gateway wiring.**
+  - **`src/adapters/upstream.rs`:** `UpstreamClient` + `UpstreamAdapter` (`ResourceAdapter`).
+    - `execute` is a `tools/call`; provider JSON from `structuredContent` or first text content.
+    - `call_aws` uses `aws_cli`: stamp `--client-token` for `RunInstances`, probe, terminate / Route 53 DELETE.
+    - Unknown tools and `call_aws` Pivots are `Irreversible`; Observe is non-side-effecting at the Gateway.
+    - `adapter_id` is the upstream `credential_id`.
+  - **`src/proxy.rs` Gateway:** with `PARCAI_DB` set, `tools/call` goes through `dispatch` (step log, token, compensation). Without a database, still bare-forwards (routing tests).
+    - `Proxy::set_credential` / `credential`; `start_upstreams` sets each from `Upstream::credential_id`.
+    - `IndexedClient` re-enters the shared forwarder under `Arc<Mutex<…>>`.
+    - Header labels mint filaments like `ToolHost` (`header:` prefix).
+  - **Tests:** `tests/upstream_adapter.rs` (4), `tests/gateway_dispatch.rs` (1). `proxy_http` unwinding test updated for the new reply shape.
+  - **Preflight:** fmt, clippy, `cargo test` (132 passed) clean.
+  - **Observations (19:10 local):** `observations` table in each filament file. A read is not a step. Columns: per-filament `seq`, `after_step_id` (last committed step before the read, 0 if none), tool name, canonical args, status, latency, SHA-256 and byte size of the result. No result body. Test: `a_read_is_an_observation_linked_to_the_step_before_it`.
+  - **Still open on this move:**
+    - Error taxonomy (MCP transport vs provider; confirmed 17:36).
+    - Port demos / delete `mcp-server` after live AWS + time-travel under spin.
+    - `mcp-server` / `ToolHost` still exist and still call AWS via `AwsAdapter`.
 - **Next Actions:**
-  1. The `dispatch` move into `parcai spin` (decisions settled 17:11 / 17:36). Wire `credential_id` there; delete `mcp-server` after live AWS and time-travel demos pass under spin.
-  2. Outreach message and interview script draft (backlog, about an hour).
-  3. Parallel-call test (parked until after the other immediate items).
+  1. Done 19:10, uncommitted: observations table with `seq` and `after_step_id`.
+  2. Error taxonomy (MCP transport vs provider).
+  3. Port tests/demos; delete `mcp-server` when live AWS + time-travel pass under spin.
+  4. Outreach message and interview script draft.
+  5. Parallel-call test (parked).

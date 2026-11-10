@@ -2,9 +2,9 @@
 //!
 //! `parcai spin` listens on 127.0.0.1 and the harness POSTs JSON-RPC to `/mcp`.
 //! The harness does not start parcai, so a harness crash leaves parcai, the
-//! filaments, and the adapters running. A tool call is forwarded to the
-//! downstream MCP server that listed the tool. That server is the resource
-//! adapter. It calls the provider.
+//! filaments, and the adapters running. A tool call is mediated by `dispatch`
+//! and the upstream adapter, then forwarded as a `tools/call` to the MCP
+//! server that listed the tool.
 //!
 //! `X-Parcai-Filament` names the filament. Without it, calls use the anonymous
 //! filament, which assumes one agent calling tools one after another.
@@ -20,7 +20,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::hashing::FilamentId;
+use crate::adapter::{AdapterError, DispatchEnvelope, ResourceAdapter};
+use crate::adapters::aws_cli::{self, CallClass};
+use crate::adapters::upstream::{UpstreamAdapter, UpstreamClient};
+use crate::db::{ObservationInsert, ParcaiDb, PolicyOutcome, StepInsert};
+use crate::dispatch::dispatch;
+use crate::hashing::{
+    action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
+};
+use crate::mcp::HEADER_LABEL;
 
 /// Where a harness request goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +44,8 @@ pub enum Route {
 pub struct Proxy {
     owners: BTreeMap<String, usize>,
     tools: Vec<Value>,
+    /// `credential_id` per downstream index (owner 2026-11-09).
+    credentials: Vec<String>,
 }
 
 impl Proxy {
@@ -56,6 +66,24 @@ impl Proxy {
             self.owners.insert(name.to_string(), downstream);
             self.tools.push(tool.clone());
         }
+    }
+
+    /// Set the step-log `credential_id` for `downstream`.
+    pub fn set_credential(&mut self, downstream: usize, credential_id: impl Into<String>) {
+        let credential_id = credential_id.into();
+        if self.credentials.len() <= downstream {
+            self.credentials.resize(downstream + 1, String::new());
+        }
+        self.credentials[downstream] = credential_id;
+    }
+
+    /// The `credential_id` for `downstream`, or `"upstream-{n}"` if unset.
+    pub fn credential(&self, downstream: usize) -> &str {
+        self.credentials
+            .get(downstream)
+            .map(String::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("upstream")
     }
 
     /// Decide a single JSON-RPC line from the harness.
@@ -691,6 +719,7 @@ pub fn start_upstreams(
             .cloned()
             .unwrap_or_default();
         proxy.learn(index, &tools);
+        proxy.set_credential(index, entry.credential_id());
         downstreams.push(downstream);
     }
     Ok((
@@ -706,7 +735,7 @@ pub type Forward = Box<dyn FnMut(usize, &str) -> Result<String, String> + Send>;
 pub struct Gateway {
     proxy: Proxy,
     router: Mutex<FilamentRouter>,
-    forward: Mutex<Option<Forward>>,
+    forward: Arc<Mutex<Option<Forward>>>,
     in_flight: AtomicUsize,
     database: Option<std::path::PathBuf>,
 }
@@ -716,7 +745,7 @@ impl Gateway {
         Self {
             proxy,
             router: Mutex::new(FilamentRouter::new(idle)),
-            forward: Mutex::new(Some(forward)),
+            forward: Arc::new(Mutex::new(Some(forward))),
             in_flight: AtomicUsize::new(0),
             database: None,
         }
@@ -771,17 +800,135 @@ impl Gateway {
                         .finish(&scope, Instant::now());
                     return Some(refusal);
                 }
-                let message = with_scope(&message, &scope);
-                let result = match self.forward.lock().expect("forward").as_mut() {
-                    Some(forward) => forward(downstream, &message),
-                    None => Err("parcai is stopping".into()),
-                };
+                let result = self.dispatch_tools_call(&id, downstream, &message, &scope);
                 self.router
                     .lock()
                     .expect("router")
                     .finish(&scope, Instant::now());
-                Some(result.unwrap_or_else(|error| error_reply(&id, -32603, &error)))
+                Some(result)
             }
+        }
+    }
+
+    /// Mediate a tools/call through `dispatch`, then forward to the upstream.
+    fn dispatch_tools_call(
+        &self,
+        id: &Value,
+        downstream: usize,
+        message: &str,
+        scope: &Scope,
+    ) -> String {
+        let request: Value = match serde_json::from_str(message) {
+            Ok(request) => request,
+            Err(error) => return error_reply(id, -32700, &error.to_string()),
+        };
+        let name = request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut arguments = request
+            .pointer("/params/arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if let Some(object) = arguments.as_object_mut() {
+            object.remove("filament_id");
+        }
+
+        let Some(database) = self.database.as_deref() else {
+            // No step log configured: bare-forward (routing-only tests).
+            let message = with_scope(message, scope);
+            return match self.forward.lock().expect("forward").as_mut() {
+                Some(forward) => forward(downstream, &message)
+                    .unwrap_or_else(|error| error_reply(id, -32603, &error)),
+                None => error_reply(id, -32603, "parcai is stopping"),
+            };
+        };
+
+        let credential_id = self.proxy.credential(downstream).to_string();
+        let client = IndexedClient {
+            downstream,
+            forward: Arc::clone(&self.forward),
+        };
+        let adapter = UpstreamAdapter::new(credential_id.clone(), &client);
+        let side_effecting = !matches!(
+            (name.as_str(), aws_cli::classify(&arguments)),
+            ("call_aws", CallClass::Observe)
+        );
+
+        let outcome = (|| -> Result<Value, String> {
+            let mut log = ParcaiDb::open(database).map_err(|error| error.to_string())?;
+            let filament_id = ensure_scope_filament(&mut log, scope, &credential_id)?;
+            if log
+                .is_severed(filament_id)
+                .map_err(|error| error.to_string())?
+            {
+                return Err("filament is severed".into());
+            }
+            let urn = adapter
+                .resource_urn(&name, &arguments)
+                .map_err(|error| format!("{error:?}"))?;
+            let args =
+                canonical_json(&arguments.to_string()).map_err(|error| format!("{error:?}"))?;
+            let last = log
+                .last_step(filament_id)
+                .map_err(|error| error.to_string())?;
+            let step_id = StepId::new(last + 1).expect("step");
+            let target = ActionTarget {
+                adapter_id: &credential_id,
+                operation: &name,
+                args: &args,
+                resource_urn: &urn,
+            };
+            let token = idempotency_token(filament_id, step_id, &target);
+            let hash = action_hash(&credential_id, &target);
+            let mut envelope = DispatchEnvelope::new(&credential_id, &name, urn.clone(), arguments);
+            envelope.side_effecting = side_effecting;
+            let step = side_effecting.then_some((
+                StepInsert {
+                    filament_id,
+                    step_id,
+                    credential_id: &credential_id,
+                    target: &target,
+                    idempotency_token: &token,
+                    action_hash: &hash,
+                    policy_reason: None,
+                    duplicate_of: None,
+                },
+                PolicyOutcome::Allowed,
+            ));
+            let started = Instant::now();
+            let dispatched = dispatch(&adapter, &mut log, envelope, token.clone(), step)
+                .map_err(|error| format!("{error:?}"))?;
+            let latency_ms = started.elapsed().as_millis() as i64;
+            let (status, body) = match &dispatched.output {
+                Ok(output) => ("ok", output.to_string()),
+                Err(error) => ("error", format!("{error:?}")),
+            };
+            if !side_effecting {
+                let digest = sha256_hex(body.as_bytes());
+                log.record_observation(ObservationInsert {
+                    filament_id,
+                    after_step_id: last,
+                    tool_name: &name,
+                    args_json: args.as_str(),
+                    status,
+                    latency_ms,
+                    result_sha256: &digest,
+                    result_bytes: body.len() as i64,
+                })
+                .map_err(|error| error.to_string())?;
+            }
+            let output = dispatched.output.map_err(|error| format!("{error:?}"))?;
+            Ok(json!({
+                "content": [{"type": "text", "text": output.to_string()}],
+                "isError": false
+            }))
+        })();
+
+        match outcome {
+            Ok(result) => json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+            Err(error) => error_reply(id, -32603, &error),
         }
     }
 
@@ -830,6 +977,89 @@ impl Gateway {
     /// Close the downstream adapters. Waits for each to exit.
     pub fn close(&self) {
         drop(self.forward.lock().expect("forward").take());
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Forwards `tools/call` through the shared Gateway forwarder.
+struct IndexedClient {
+    downstream: usize,
+    forward: Arc<Mutex<Option<Forward>>>,
+}
+
+impl UpstreamClient for IndexedClient {
+    fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, AdapterError> {
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let reply = {
+            let mut guard = self.forward.lock().expect("forward");
+            match guard.as_mut() {
+                Some(forward) => forward(self.downstream, &request.to_string()),
+                None => Err("parcai is stopping".into()),
+            }
+        }
+        .map_err(|detail| AdapterError::Execution {
+            adapter_id: "upstream".into(),
+            detail,
+        })?;
+        let reply: Value =
+            serde_json::from_str(&reply).map_err(|error| AdapterError::Execution {
+                adapter_id: "upstream".into(),
+                detail: error.to_string(),
+            })?;
+        if let Some(error) = reply.get("error") {
+            return Err(AdapterError::Execution {
+                adapter_id: "upstream".into(),
+                detail: error.to_string(),
+            });
+        }
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+/// Register the filament named by `scope` in the step log.
+fn ensure_scope_filament(
+    log: &mut ParcaiDb,
+    scope: &Scope,
+    credential_id: &str,
+) -> Result<FilamentId, String> {
+    match scope {
+        Scope::Anonymous { filament_id, .. } => {
+            log.ensure_filament(*filament_id, credential_id, None, Some("anonymous"))
+                .map_err(|error| error.to_string())?;
+            Ok(*filament_id)
+        }
+        Scope::Header(value) => {
+            if let Ok(filament_id) = FilamentId::parse(value) {
+                return match log.filament_exists(filament_id) {
+                    Ok(true) => Ok(filament_id),
+                    Ok(false) => Err(format!("unknown filament {value}")),
+                    Err(error) => Err(error.to_string()),
+                };
+            }
+            let label = format!("{HEADER_LABEL}{value}");
+            if let Some(filament_id) = log
+                .filament_for_label(&label)
+                .map_err(|error| error.to_string())?
+            {
+                return Ok(filament_id);
+            }
+            let filament_id = FilamentId::new();
+            log.ensure_filament(filament_id, credential_id, None, Some(&label))
+                .map_err(|error| error.to_string())?;
+            Ok(filament_id)
+        }
     }
 }
 

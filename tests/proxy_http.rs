@@ -266,14 +266,12 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     .with_database(&db_path);
 
     let first: Value = serde_json::from_str(&gateway.handle(&call(1), None).unwrap()).unwrap();
-    let anonymous = FilamentId::parse(
-        first["result"]["meta"]["parcai/filament_id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    db.ensure_filament(anonymous, "mcp", None, Some("anonymous"))
-        .unwrap();
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    // spin now mediates through dispatch; the anonymous filament is in the step log.
+    let anonymous = db
+        .filament_for_label("anonymous")
+        .unwrap()
+        .expect("anonymous filament minted on first call");
     for filament in [labeled, named, anonymous] {
         assert!(db.begin_unwind(filament).unwrap());
     }

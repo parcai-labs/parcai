@@ -1,0 +1,244 @@
+//! Spec-driven adapter whose provider I/O is a `tools/call` to an upstream
+//! MCP server (Debt-017 reversed, owner 2026-11-07). Bundled specs classify
+//! each tool; a tool with no inverse is a Pivot.
+
+use serde_json::{json, Value};
+
+use crate::adapter::{
+    AdapterError, CompensationHandle, DispatchEnvelope, PendingCompensation, ProbeOutcome,
+    ProbeResult, ResourceAdapter, VerifiedEnvelope,
+};
+use crate::adapters::aws_cli::{self, CallClass};
+
+/// Sends one MCP `tools/call` and returns the tool result object.
+pub trait UpstreamClient {
+    fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, AdapterError>;
+}
+
+/// One upstream MCP server, named by its [`credential_id`](Self::new).
+pub struct UpstreamAdapter<'a, C: UpstreamClient> {
+    credential_id: String,
+    client: &'a C,
+}
+
+impl<'a, C: UpstreamClient> UpstreamAdapter<'a, C> {
+    pub fn new(credential_id: impl Into<String>, client: &'a C) -> Self {
+        Self {
+            credential_id: credential_id.into(),
+            client,
+        }
+    }
+}
+
+impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<'_, C> {
+    fn adapter_id(&self) -> &str {
+        &self.credential_id
+    }
+
+    fn resource_urn(&self, operation: &str, args: &Value) -> Result<String, AdapterError> {
+        if operation == "call_aws" {
+            if let Some(hint) = first_command(args).and_then(AwsHint::parse) {
+                return Ok(format!(
+                    "{}:{}:{}",
+                    self.credential_id, hint.service, hint.region
+                ));
+            }
+        }
+        Ok(format!("{}:{operation}", self.credential_id))
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        let token = envelope
+            .envelope()
+            .idempotency_token()
+            .ok_or_else(|| AdapterError::MissingIdempotencyToken {
+                adapter_id: self.credential_id.clone(),
+                operation: envelope.envelope().operation.clone(),
+            })?
+            .to_string();
+        if envelope.envelope().operation != "call_aws" {
+            return Ok(());
+        }
+        // Ghost retry only where the spec names a token slot (2026-11-07).
+        if aws_cli::classify(&envelope.envelope().payload) == CallClass::RunInstances {
+            *envelope.payload_mut() =
+                aws_cli::stamp_client_token(&envelope.envelope().payload, &token);
+        }
+        Ok(())
+    }
+
+    fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let envelope = envelope.envelope();
+        let result = self
+            .client
+            .call_tool(&envelope.operation, &envelope.payload)?;
+        provider_body(&self.credential_id, &result)
+    }
+
+    fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
+        let absent = ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone());
+        if envelope.operation != "call_aws"
+            || aws_cli::classify(&envelope.payload) != CallClass::RunInstances
+        {
+            return absent;
+        }
+        let Some(token) = envelope.idempotency_token() else {
+            return ProbeResult {
+                outcome: ProbeOutcome::Indeterminate,
+                resource_ref: envelope.resource_ref.clone(),
+                provider_state: Value::Null,
+                detail: "missing idempotency token".into(),
+            };
+        };
+        let probe = aws_cli::probe_arguments(&envelope.payload, token);
+        match self.client.call_tool("call_aws", &probe) {
+            Ok(result) => match provider_body(&self.credential_id, &result) {
+                Ok(state) if has_instances(&state) => ProbeResult {
+                    outcome: ProbeOutcome::Applied,
+                    resource_ref: envelope.resource_ref.clone(),
+                    provider_state: state,
+                    detail: String::new(),
+                },
+                Ok(_) => absent,
+                Err(error) => ProbeResult {
+                    outcome: ProbeOutcome::Indeterminate,
+                    resource_ref: envelope.resource_ref.clone(),
+                    provider_state: Value::Null,
+                    detail: format!("{error:?}"),
+                },
+            },
+            Err(error) => ProbeResult {
+                outcome: ProbeOutcome::Indeterminate,
+                resource_ref: envelope.resource_ref.clone(),
+                provider_state: Value::Null,
+                detail: format!("{error:?}"),
+            },
+        }
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        let irreversible = || AdapterError::Irreversible {
+            adapter_id: self.credential_id.clone(),
+            operation: envelope.operation.clone(),
+        };
+        if envelope.operation != "call_aws" {
+            return Err(irreversible());
+        }
+        match aws_cli::classify(&envelope.payload) {
+            // Keep the forward arguments so resolve can build the inverse.
+            CallClass::RunInstances | CallClass::CreateRecords => Ok(PendingCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: self.credential_id.clone(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+                inverse_operation: "call_aws".into(),
+                payload: envelope.payload.clone(),
+            }),
+            CallClass::Observe | CallClass::Pivot => Err(irreversible()),
+        }
+    }
+
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        let Some(inverse) = aws_cli::inverse_arguments(&pending.payload, outcome) else {
+            return Err(AdapterError::CompensationUnresolved {
+                adapter_id: self.credential_id.clone(),
+                operation: pending.operation.clone(),
+                detail: "upstream response named no resource to undo".into(),
+            });
+        };
+        Ok(CompensationHandle {
+            // Must equal the action's token (CompensationLog contract).
+            handle_id: pending.action_token.clone(),
+            adapter_id: pending.adapter_id.clone(),
+            operation: pending.operation.clone(),
+            resource_ref: pending.resource_ref.clone(),
+            inverse_operation: pending.inverse_operation.clone(),
+            payload: inverse,
+            idempotency_token: format!("undo-{}", pending.action_token),
+        })
+    }
+}
+
+/// Pull the provider JSON out of an MCP tool result.
+fn provider_body(adapter_id: &str, result: &Value) -> Result<Value, AdapterError> {
+    if result.get("isError").and_then(Value::as_bool) == Some(true) {
+        return Err(AdapterError::Execution {
+            adapter_id: adapter_id.into(),
+            detail: result
+                .pointer("/content/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream tool returned isError")
+                .into(),
+        });
+    }
+    if let Some(structured) = result.get("structuredContent") {
+        return Ok(structured.clone());
+    }
+    let text = result
+        .pointer("/content/0/text")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if text.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text).or_else(|_| Ok(json!({"text": text})))
+}
+
+fn has_instances(state: &Value) -> bool {
+    state
+        .get("Instances")
+        .and_then(Value::as_array)
+        .is_some_and(|instances| !instances.is_empty())
+        || state
+            .get("Reservations")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .any(|reservation| {
+                reservation
+                    .get("Instances")
+                    .and_then(Value::as_array)
+                    .is_some_and(|instances| !instances.is_empty())
+            })
+}
+
+fn first_command(arguments: &Value) -> Option<&str> {
+    match arguments.get("cli_command") {
+        Some(Value::String(command)) => Some(command.as_str()),
+        Some(Value::Array(commands)) => commands.first().and_then(Value::as_str),
+        _ => None,
+    }
+}
+
+struct AwsHint {
+    service: String,
+    region: String,
+}
+
+impl AwsHint {
+    fn parse(command: &str) -> Option<Self> {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        let service = words.get(1)?.to_string();
+        let region = words
+            .windows(2)
+            .find(|pair| pair[0] == "--region")
+            .map(|pair| pair[1].to_string())
+            .or_else(|| {
+                words
+                    .iter()
+                    .find_map(|word| word.strip_prefix("--region=").map(str::to_string))
+            })
+            .unwrap_or_else(|| "default".into());
+        Some(Self { service, region })
+    }
+}
