@@ -277,6 +277,101 @@ pub fn downstream_commands() -> Vec<Vec<String>> {
     vec![vec![sibling]]
 }
 
+/// One `PARCAI_DOWNSTREAMS` entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Upstream {
+    /// A command parcai starts and talks to over stdio. It inherits parcai's
+    /// environment.
+    Local(Vec<String>),
+    /// A hosted MCP server parcai calls over HTTP.
+    Remote { url: String, key: Option<KeySource> },
+}
+
+/// Where a hosted upstream's key comes from. Never the key itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySource {
+    /// `bearer_env=NAME`: send `Authorization: Bearer <$NAME>`.
+    BearerEnv(String),
+    /// `header_env=NAME`: send `Authorization: <$NAME>`, for schemes such as
+    /// Atlassian's Basic auth.
+    HeaderEnv(String),
+}
+
+/// Parse `;;`-separated entries. An entry starting with `https://`, or
+/// `http://` to a loopback host, is hosted; anything else is a command.
+pub fn parse_upstreams(raw: &str) -> Result<Vec<Upstream>, String> {
+    raw.split(";;")
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .map(parse_upstream)
+        .collect()
+}
+
+fn parse_upstream(entry: &str) -> Result<Upstream, String> {
+    let mut words = entry.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    if !first.starts_with("https://") && !first.starts_with("http://") {
+        return Ok(Upstream::Local(
+            std::iter::once(first)
+                .chain(words)
+                .map(str::to_string)
+                .collect(),
+        ));
+    }
+    let refuse = |why: &str| Err(format!("downstream {first}: {why}"));
+    if first.starts_with("http://") && !loopback(first) {
+        return refuse("use https; plain http is allowed only to 127.0.0.1 or localhost");
+    }
+    let mut key = None;
+    for option in words {
+        let source = match option.split_once('=') {
+            Some(("bearer_env", name)) if !name.is_empty() => KeySource::BearerEnv(name.into()),
+            Some(("header_env", name)) if !name.is_empty() => KeySource::HeaderEnv(name.into()),
+            Some(("bearer_env" | "header_env", _)) => return refuse("name the variable"),
+            _ => return refuse(
+                "unknown option; a key comes from bearer_env=NAME or header_env=NAME, never inline",
+            ),
+        };
+        if key.replace(source).is_some() {
+            return refuse("name one key source");
+        }
+    }
+    Ok(Upstream::Remote {
+        url: first.to_string(),
+        key,
+    })
+}
+
+fn loopback(url: &str) -> bool {
+    let authority = url
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// The `Authorization` header value for `source`, read through `env` once
+/// at start. Errors name the variable and never echo a value.
+pub fn authorization(
+    source: &KeySource,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<String, String> {
+    let (name, bearer) = match source {
+        KeySource::BearerEnv(name) => (name, true),
+        KeySource::HeaderEnv(name) => (name, false),
+    };
+    match env(name) {
+        Some(value) if !value.is_empty() && bearer => Ok(format!("Bearer {value}")),
+        Some(value) if !value.is_empty() => Ok(value),
+        _ => Err(format!("environment variable {name} is unset or empty")),
+    }
+}
+
 struct Downstream {
     stdin: Option<ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
