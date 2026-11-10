@@ -238,6 +238,10 @@ fn classify(rows: Vec<crate::db::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
     let mut actions = Vec::new();
     let mut undid = false;
     for row in rows {
+        if row.status == "PENDING" {
+            actions.push(Walk::Halt(row));
+            break;
+        }
         if row.status == "IRREVERSIBLE" {
             if *pivots == PivotPass::Halt && undid {
                 actions.push(Walk::Halt(row));
@@ -284,12 +288,15 @@ fn preview_message(
         .collect();
     skipped.reverse();
     let halted = actions.iter().find_map(|action| match action {
-        Walk::Halt(row) => Some((row.step_id, row.operation.as_str())),
+        Walk::Halt(row) => Some((row.step_id, row.operation.as_str(), row.status.as_str())),
         _ => None,
     });
 
     if undone.is_empty() && skipped.is_empty() {
-        if let Some((step, operation)) = halted {
+        if let Some((step, _, "PENDING")) = halted {
+            return format!("Step {step} may or may not have landed. Check it by hand.");
+        }
+        if let Some((step, operation, _)) = halted {
             return format!(
                 "Nothing to undo. Step {step} {operation} has no inverse and stops the walk."
             );
@@ -306,10 +313,16 @@ fn preview_message(
             line.push_str(&format!(" Step {step} {operation} stays."));
         }
     }
-    if let Some((step, operation)) = halted {
-        line.push_str(&format!(
-            " Stop at step {step} {operation} (no inverse). Steps 1-{step} stay."
-        ));
+    if let Some((step, operation, status)) = halted {
+        if status == "PENDING" {
+            line.push_str(&format!(
+                " Step {step} may or may not have landed. Check it by hand."
+            ));
+        } else {
+            line.push_str(&format!(
+                " Stop at step {step} {operation} (no inverse). Steps 1-{step} stay."
+            ));
+        }
     }
     if confirm {
         line.push_str(" Enter 'y' to continue or 'n' to abort:");

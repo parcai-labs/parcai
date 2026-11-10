@@ -240,6 +240,57 @@ fn inverses(report: &parcai::UnwindReport) -> Vec<&str> {
 }
 
 #[test]
+fn unwind_refuses_to_walk_past_a_pending_step() {
+    // A PENDING step may or may not have landed. Setup: a committed instance,
+    // then a step left PENDING, then a committed DNS record. Success: the walk
+    // undoes the DNS record, stops at the PENDING step, and leaves the instance.
+    // The plan names that step and tells the operator to check it by hand.
+    let (dir, mut log, filament_id, adapter) = open_log("pending-halt");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    let args = canonical_json("{}").unwrap();
+    let target = ActionTarget {
+        adapter_id: "demo",
+        operation: "send_email",
+        args: &args,
+        resource_urn: "demo:send_email",
+    };
+    log.record_pending_step(
+        StepInsert {
+            filament_id,
+            step_id: StepId::new(2).unwrap(),
+            credential_id: "demo",
+            target: &target,
+            idempotency_token: "step-2",
+            action_hash: "hash-2",
+            policy_reason: None,
+            duplicate_of: None,
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
+
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
+    assert!(
+        plan.message
+            .contains("Step 2 may or may not have landed. Check it by hand."),
+        "{}",
+        plan.message
+    );
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+
+    assert_eq!(inverses(&report), vec!["delete_dns_record"]);
+    assert_eq!(report.halted_at, Some(2));
+    assert_eq!(adapter.ec2.borrow().len(), 1);
+    assert!(adapter.dns.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn unwind_stops_at_the_first_pivot_and_leaves_older_steps() {
     // Protects ADR-007: a chosen rewind halts at a Pivot. Setup: an instance,
     // then an email with no inverse, then a DNS record. Success: only the DNS

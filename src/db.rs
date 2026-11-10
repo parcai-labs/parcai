@@ -1861,8 +1861,10 @@ impl ParcaiDb {
         Ok(())
     }
 
-    /// Compensations newer than `after_step_id`, newest step first.
-    /// `None` returns every resolved or irreversible row in the filament.
+    /// Compensations newer than `after_step_id`, newest step first, plus any
+    /// PENDING step in that range. A PENDING step may or may not have landed,
+    /// so the walk stops there instead of undoing older steps under it.
+    /// `None` returns every such row in the filament.
     pub fn unwind_rows(
         &self,
         filament_id: FilamentId,
@@ -1932,6 +1934,39 @@ impl ParcaiDb {
                 out.push(row?);
             }
         }
+        drop(stmt);
+        let mut pending_sql = String::from(
+            "SELECT step_id, operation FROM steps WHERE filament_id = ?1 AND status = 'PENDING'",
+        );
+        if after_step_id.is_some() {
+            pending_sql.push_str(" AND step_id > ?2");
+        }
+        let mut pending_stmt = file.prepare(&pending_sql)?;
+        let map_row = |row: &rusqlite::Row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
+        let pending_rows: Vec<(i64, String)> = if let Some(step) = after_step_id {
+            pending_stmt
+                .query_map(params![run, step.get()], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            pending_stmt
+                .query_map(params![run], map_row)?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let pending_ids: std::collections::HashSet<u64> = pending_rows
+            .iter()
+            .map(|(step_id, _)| *step_id as u64)
+            .collect();
+        out.retain(|row| !pending_ids.contains(&row.step_id));
+        for (step_id, operation) in pending_rows {
+            out.push(UnwindRow {
+                step_id: step_id as u64,
+                action_token: String::new(),
+                status: "PENDING".into(),
+                operation,
+                handle: None,
+            });
+        }
+        out.sort_by_key(|row| std::cmp::Reverse(row.step_id));
         Ok(out)
     }
 
