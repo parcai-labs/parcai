@@ -30,8 +30,9 @@ pub use control::{
     ask, encode_error, encode_report, encode_severed, listen, socket_path, ControlCommand,
 };
 pub use db::{
-    AbortOutcome, AttemptKind, DbError, DuplicateMatch, FilamentSummary, ParcaiDb, PolicyOutcome,
-    StepAttemptRecord, StepInsert, StepRecord, StepSink, StepStatus, WouldHaveBlockedSummary,
+    AbortOutcome, AttemptKind, DbError, DuplicateMatch, FilamentSummary, OperatorResolution,
+    ParcaiDb, PolicyOutcome, StepAttemptRecord, StepInsert, StepRecord, StepSink, StepStatus,
+    WouldHaveBlockedSummary,
 };
 pub use dispatch::{dispatch, CompensationStatus, Dispatched};
 pub use hashing::{

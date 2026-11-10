@@ -10,11 +10,13 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use parcai::cli::{help_text, parse_cli, sever_preview};
+use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome};
 use parcai::control::{ask, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::spin_socket_path;
-use parcai::{confirmed, plan_unwind, AbortOutcome, CliCommand, ParcaiDb};
+use parcai::{
+    confirmed, plan_unwind, AbortOutcome, CliCommand, OperatorResolution, ParcaiDb, StepId,
+};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -92,12 +94,12 @@ fn main() -> ExitCode {
             )
         }
         CliCommand::AbortUnwind { filament_id } => abort_unwind(&database, &filament_id),
-        CliCommand::Sever { filament_id } => {
+        CliCommand::Sever { filament_id, now } => {
             let Ok(filament_id) = FilamentId::parse(&filament_id) else {
                 eprintln!("filament_id is not a runtime id");
                 return ExitCode::from(2);
             };
-            print!("{}", sever_preview(&filament_id.to_string()));
+            print!("{}", sever_preview(&filament_id.to_string(), now));
             let _ = io::stdout().flush();
             let mut answer = String::new();
             if io::stdin().read_line(&mut answer).is_err() || !confirmed(&answer) {
@@ -109,7 +111,77 @@ fn main() -> ExitCode {
             if let Ok(reply) = ask_spin(&database, &format!("sever {filament_id}")) {
                 println!("{reply}");
             }
-            print_reply(&database, &ControlCommand::Sever { filament_id })
+            let exit = print_reply(&database, &ControlCommand::Sever { filament_id });
+            if now {
+                print_unknown_steps(&database, filament_id);
+            }
+            exit
+        }
+        CliCommand::Resolve {
+            filament_id,
+            step,
+            outcome,
+        } => resolve_step(&database, &filament_id, step, outcome),
+    }
+}
+
+fn print_unknown_steps(database: &std::path::Path, filament_id: FilamentId) {
+    let log = match ParcaiDb::open_readonly(database) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("PARCAI_DB: {error}");
+            return;
+        }
+    };
+    match log.pending_step_ids(filament_id) {
+        Ok(steps) => println!("{}", unknown_steps_line(&steps)),
+        Err(error) => eprintln!("PARCAI_DB: {error}"),
+    }
+}
+
+fn resolve_step(
+    database: &std::path::Path,
+    filament_id: &str,
+    step: u64,
+    outcome: ResolveOutcome,
+) -> ExitCode {
+    let Ok(filament_id_parsed) = FilamentId::parse(filament_id) else {
+        eprintln!("filament_id is not a runtime id");
+        return ExitCode::from(2);
+    };
+    let Some(step_id) = StepId::new(step) else {
+        eprintln!("step ids start at 1");
+        return ExitCode::from(2);
+    };
+    let (word, resolution) = match outcome {
+        ResolveOutcome::Committed => ("COMMITTED", OperatorResolution::Committed),
+        ResolveOutcome::Failed => ("FAILED", OperatorResolution::Failed),
+    };
+    print!(
+        "Mark step {step} of {filament_id} {word}. A settled step cannot be changed. Enter 'y' to continue or 'n' to abort:"
+    );
+    let _ = io::stdout().flush();
+    let mut answer = String::new();
+    if io::stdin().read_line(&mut answer).is_err() || !confirmed(&answer) {
+        eprintln!("aborted");
+        return ExitCode::from(1);
+    }
+    println!();
+    let log = match ParcaiDb::open(database) {
+        Ok(log) => log,
+        Err(error) => {
+            eprintln!("PARCAI_DB: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    match log.resolve_step(filament_id_parsed, step_id, resolution) {
+        Ok(()) => {
+            println!("Step {step} is {word}.");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("{error}");
+            ExitCode::from(1)
         }
     }
 }

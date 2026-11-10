@@ -12,8 +12,8 @@ use std::time::Duration;
 use parcai::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DbError, DispatchEnvelope,
-    DuplicateMatch, FilamentId, ParcaiDb, PendingCompensation, PolicyOutcome, ProbeOutcome,
-    ProbeResult, ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
+    DuplicateMatch, FilamentId, OperatorResolution, ParcaiDb, PendingCompensation, PolicyOutcome,
+    ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -1123,4 +1123,133 @@ fn lost_response_indeterminate_probe_does_not_retry() {
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
         vec![AttemptKind::Execute, AttemptKind::Probe]
     );
+}
+
+#[test]
+fn resolve_closes_only_a_pending_step() {
+    // Owner 2026-11-10: an Unknown step is still PENDING. `parcai resolve`
+    // may mark it COMMITTED or FAILED. Setup: two pending steps, one with a
+    // pending undo. Success: --failed and --committed each close their step,
+    // the undo follows that conclusion, and a second resolve of a settled
+    // step is rejected by name.
+    let temp_dir = std::env::temp_dir().join(format!("parcai_resolve_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&temp_dir).unwrap();
+    let db_path = temp_dir.join("step_log.db");
+    let mut log = ParcaiDb::open(&db_path).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "cred", None, None)
+        .unwrap();
+
+    let args = canonical_json(r#"{"amount": 1}"#).unwrap();
+    let target = ActionTarget {
+        adapter_id: "stripe",
+        operation: "charges.create",
+        args: &args,
+        resource_urn: "stripe:charge/1",
+    };
+    for (step, token, hash) in [(1u64, "token-1", "hash-1"), (2, "token-2", "hash-2")] {
+        log.record_pending_step(
+            StepInsert {
+                filament_id,
+                step_id: StepId::new(step).unwrap(),
+                credential_id: "cred",
+                target: &target,
+                idempotency_token: token,
+                action_hash: hash,
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )
+        .unwrap();
+    }
+    log.record_pending(&PendingCompensation {
+        action_token: "token-1".into(),
+        adapter_id: "stripe".into(),
+        operation: "charges.create".into(),
+        resource_ref: "stripe:charge/1".into(),
+        inverse_operation: "refund".into(),
+        payload: json!({ "amount": 1 }),
+    })
+    .unwrap();
+    log.record_pending(&PendingCompensation {
+        action_token: "token-2".into(),
+        adapter_id: "stripe".into(),
+        operation: "charges.create".into(),
+        resource_ref: "stripe:charge/1".into(),
+        inverse_operation: "refund".into(),
+        payload: json!({ "amount": 1 }),
+    })
+    .unwrap();
+
+    assert_eq!(log.pending_step_ids(filament_id).unwrap(), vec![1, 2]);
+
+    log.resolve_step(
+        filament_id,
+        StepId::new(1).unwrap(),
+        OperatorResolution::Failed,
+    )
+    .unwrap();
+    assert_eq!(
+        log.get_step(filament_id, StepId::new(1).unwrap())
+            .unwrap()
+            .unwrap()
+            .status,
+        StepStatus::Failed
+    );
+    assert_eq!(
+        compensation_status(&db_path, filament_id, "token-1"),
+        "DISCARDED"
+    );
+
+    log.resolve_step(
+        filament_id,
+        StepId::new(2).unwrap(),
+        OperatorResolution::Committed,
+    )
+    .unwrap();
+    assert_eq!(
+        log.get_step(filament_id, StepId::new(2).unwrap())
+            .unwrap()
+            .unwrap()
+            .status,
+        StepStatus::Committed
+    );
+    assert_eq!(
+        compensation_status(&db_path, filament_id, "token-2"),
+        "RESOLVED"
+    );
+    assert!(log.pending_step_ids(filament_id).unwrap().is_empty());
+
+    let again = log
+        .resolve_step(
+            filament_id,
+            StepId::new(2).unwrap(),
+            OperatorResolution::Failed,
+        )
+        .unwrap_err();
+    assert!(again.to_string().contains("COMMITTED"), "{again}");
+    let missing = log
+        .resolve_step(
+            filament_id,
+            StepId::new(9).unwrap(),
+            OperatorResolution::Failed,
+        )
+        .unwrap_err();
+    assert!(missing.to_string().contains("not found"), "{missing}");
+
+    drop(log);
+    fs::remove_dir_all(temp_dir).unwrap();
+}
+
+fn compensation_status(database: &std::path::Path, filament_id: FilamentId, token: &str) -> String {
+    let reader =
+        rusqlite::Connection::open(parcai::db::filament_file(database, filament_id)).unwrap();
+    reader
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1",
+            [token],
+            |row| row.get(0),
+        )
+        .unwrap()
 }

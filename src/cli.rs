@@ -30,6 +30,14 @@ pub enum CliCommand {
     },
     Sever {
         filament_id: String,
+        /// Leave the call in flight Unknown instead of waiting for it to finish.
+        now: bool,
+    },
+    /// Mark one Unknown (PENDING) step COMMITTED or FAILED. A settled step is rejected.
+    Resolve {
+        filament_id: String,
+        step: u64,
+        outcome: ResolveOutcome,
     },
     /// Print the overview, or one command's page. Needs no `PARCAI_DB`.
     Help {
@@ -37,9 +45,16 @@ pub enum CliCommand {
     },
 }
 
+/// What the operator concluded after checking an Unknown step by hand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolveOutcome {
+    Committed,
+    Failed,
+}
+
 /// Every command `parcai help <command>` has a page for.
 /// `fila` is the short alias for `filaments`.
-pub const COMMANDS: [&str; 8] = [
+pub const COMMANDS: [&str; 9] = [
     "spin",
     "stop",
     "filaments",
@@ -47,6 +62,7 @@ pub const COMMANDS: [&str; 8] = [
     "trace",
     "unwind",
     "sever",
+    "resolve",
     "help",
 ];
 
@@ -122,25 +138,107 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Trace { filament_id })
         }
         "unwind" => parse_unwind(&mut args),
-        "sever" => {
-            let filament_id = args
-                .next()
-                .ok_or("usage: parcai sever <filament_id>")?
-                .to_string();
-            if args.next().is_some() {
-                return Err("parcai sever takes one filament id".into());
-            }
-            Ok(CliCommand::Sever { filament_id })
-        }
+        "sever" => parse_sever(&mut args),
+        "resolve" => parse_resolve(&mut args),
         other => Err(format!("unknown command {other}")),
     }
 }
 
 /// The line shown before `parcai sever` stops tool calls.
-pub fn sever_preview(filament_id: &str) -> String {
+pub fn sever_preview(filament_id: &str, now: bool) -> String {
+    if now {
+        format!(
+            "Stop accepting tool calls for {filament_id} now. The call in flight stays Unknown until you resolve it. Enter 'y' to continue or 'n' to abort:"
+        )
+    } else {
+        format!(
+            "Stop accepting tool calls for {filament_id}. The call in flight is left to finish. Enter 'y' to continue or 'n' to abort:"
+        )
+    }
+}
+
+/// The line `sever --now` prints after the latch. Every id is a PENDING step.
+pub fn unknown_steps_line(steps: &[u64]) -> String {
+    if steps.is_empty() {
+        return "No step was left Unknown.".into();
+    }
+    let ids = steps
+        .iter()
+        .map(|step| format!("step {step}"))
+        .collect::<Vec<_>>()
+        .join(", ");
     format!(
-        "Stop accepting tool calls for {filament_id}. Steps stay as they are. Enter 'y' to continue or 'n' to abort:"
+        "Left Unknown: {ids}. Check by hand, then `parcai resolve <filament_id> <step> --committed` or `--failed`."
     )
+}
+
+fn parse_sever<'a>(
+    args: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Result<CliCommand, String> {
+    let mut filament_id = None;
+    let mut now = false;
+    for token in args {
+        match token {
+            "--now" => {
+                if now {
+                    return Err("pass --now once".into());
+                }
+                now = true;
+            }
+            "--force" => {
+                return Err(
+                    "sever does not kill a process; use --now to leave the call in flight Unknown"
+                        .into(),
+                );
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+            _ => {
+                if filament_id.is_some() {
+                    return Err("parcai sever takes one filament id".into());
+                }
+                filament_id = Some(token.to_string());
+            }
+        }
+    }
+    let filament_id = filament_id.ok_or("usage: parcai sever <filament_id> [--now]")?;
+    Ok(CliCommand::Sever { filament_id, now })
+}
+
+fn parse_resolve<'a>(
+    args: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Result<CliCommand, String> {
+    let filament_id = args
+        .next()
+        .ok_or("usage: parcai resolve <filament_id> <step> (--committed | --failed)")?
+        .to_string();
+    let step_text = args
+        .next()
+        .ok_or("usage: parcai resolve <filament_id> <step> (--committed | --failed)")?;
+    let step: u64 = step_text
+        .parse()
+        .map_err(|_| format!("step must be a number, got {step_text}"))?;
+    if step == 0 {
+        return Err("step ids start at 1".into());
+    }
+    let mut outcome = None;
+    for token in args {
+        let next = match token {
+            "--committed" => ResolveOutcome::Committed,
+            "--failed" => ResolveOutcome::Failed,
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+            other => return Err(format!("unexpected argument {other}")),
+        };
+        if outcome.is_some() {
+            return Err("pass --committed or --failed, not both".into());
+        }
+        outcome = Some(next);
+    }
+    let outcome = outcome.ok_or("pass --committed or --failed")?;
+    Ok(CliCommand::Resolve {
+        filament_id,
+        step,
+        outcome,
+    })
 }
 
 /// The text `parcai help` prints. `None` is the overview.
@@ -153,6 +251,7 @@ pub fn help_text(topic: Option<&str>) -> Result<String, String> {
         Some("trace") => TRACE,
         Some("unwind") => UNWIND,
         Some("sever") => SEVER,
+        Some("resolve") => RESOLVE,
         Some("help") => HELP,
         Some(other) => return Err(format!("no help for {other}\nRun `parcai help` for usage.")),
     };
@@ -173,7 +272,8 @@ Commands:
   unwind <filament_id> --all [--force]       Undo the whole filament, newest first.
   unwind <filament_id> --force-all           Same as --all --force: pass every Pivot.
   unwind <filament_id> --abort               Stop a running unwind after the current step.
-  sever <filament_id>                        Refuse further tool calls. Undoes nothing.
+  sever <filament_id> [--now]               Refuse further tool calls. Undoes nothing.
+  resolve <filament_id> <step> --committed   Mark an Unknown step COMMITTED. --failed marks it FAILED.
   help [command]                             Show this list, or one command's page.
 
 Environment:
@@ -270,14 +370,31 @@ Examples:
 ";
 
 const SEVER: &str = "\
-Usage: parcai sever <filament_id>
+Usage: parcai sever <filament_id> [--now]
 
 Stops the runtime accepting tool calls for this filament. It does not undo any
 step: everything already done stays done. Use `parcai unwind` to undo. Asks for
 `y` first.
 
+Without --now, the call already in flight is left to finish. --now does not
+kill a process. It stops waiting, leaves that call Unknown (still PENDING),
+and prints the step ids. Check each one by hand, then `parcai resolve`.
+
 Example:
   parcai sever <filament_id>
+  parcai sever <filament_id> --now
+";
+
+const RESOLVE: &str = "\
+Usage: parcai resolve <filament_id> <step> (--committed | --failed)
+
+Marks one Unknown step, which is a step still PENDING, as COMMITTED or FAILED
+after you have checked it by hand. A step that is already COMMITTED, FAILED,
+or BLOCKED is rejected. Asks for `y` first.
+
+Example:
+  parcai resolve <filament_id> 4 --committed
+  parcai resolve <filament_id> 4 --failed
 ";
 
 const HELP: &str = "\
@@ -585,6 +702,57 @@ mod tests {
             assert!(parse_cli(&args(mixed)).is_err(), "{mixed:?}");
         }
         assert!(help_text(Some("unwind")).unwrap().contains("--abort"));
+    }
+
+    #[test]
+    fn sever_now_names_unknown_steps_and_resolve_names_one_outcome() {
+        // Owner 2026-11-10: `sever --now` does not kill a process. It leaves the
+        // call in flight Unknown and prints those step ids. `resolve` then
+        // marks one of them COMMITTED or FAILED. Setup: the new spellings and
+        // the ones that would override a settled step or reuse unwind's
+        // --force. Success: --now parses, the report line lists every id, and
+        // resolve requires exactly one of --committed or --failed.
+        assert_eq!(
+            parse_cli(&args("sever run-1")),
+            Ok(CliCommand::Sever {
+                filament_id: "run-1".into(),
+                now: false,
+            })
+        );
+        assert_eq!(
+            parse_cli(&args("sever run-1 --now")),
+            Ok(CliCommand::Sever {
+                filament_id: "run-1".into(),
+                now: true,
+            })
+        );
+        let force = parse_cli(&args("sever run-1 --force")).unwrap_err();
+        assert!(force.contains("--now"), "{force}");
+        assert_eq!(
+            unknown_steps_line(&[4, 7]),
+            "Left Unknown: step 4, step 7. Check by hand, then `parcai resolve <filament_id> <step> --committed` or `--failed`."
+        );
+        assert_eq!(unknown_steps_line(&[]), "No step was left Unknown.");
+        assert_eq!(
+            parse_cli(&args("resolve run-1 4 --committed")),
+            Ok(CliCommand::Resolve {
+                filament_id: "run-1".into(),
+                step: 4,
+                outcome: ResolveOutcome::Committed,
+            })
+        );
+        assert_eq!(
+            parse_cli(&args("resolve run-1 4 --failed")),
+            Ok(CliCommand::Resolve {
+                filament_id: "run-1".into(),
+                step: 4,
+                outcome: ResolveOutcome::Failed,
+            })
+        );
+        assert!(parse_cli(&args("resolve run-1 4")).is_err());
+        assert!(parse_cli(&args("resolve run-1 4 --committed --failed")).is_err());
+        assert!(help_text(Some("sever")).unwrap().contains("--now"));
+        assert!(help_text(Some("resolve")).unwrap().contains("already"));
     }
 
     #[test]

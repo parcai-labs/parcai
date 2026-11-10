@@ -58,6 +58,13 @@ impl std::str::FromStr for StepStatus {
     }
 }
 
+/// The operator's conclusion for one Unknown step (`parcai resolve`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorResolution {
+    Committed,
+    Failed,
+}
+
 /// Policy evaluation outcome for a step (Debt-020).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PolicyOutcome {
@@ -353,6 +360,12 @@ pub enum DbError {
         filament_id: FilamentId,
         step_id: StepId,
     },
+    /// `resolve` was asked to change a step that is no longer PENDING.
+    StepSettled {
+        filament_id: FilamentId,
+        step_id: StepId,
+        status: String,
+    },
     ConcurrentInFlight {
         credential_id: String,
         action_hash: String,
@@ -372,6 +385,17 @@ impl fmt::Display for DbError {
                 write!(
                     f,
                     "step not found: filament {filament_id}, step {}",
+                    step_id.get()
+                )
+            }
+            Self::StepSettled {
+                filament_id,
+                step_id,
+                status,
+            } => {
+                write!(
+                    f,
+                    "step {} on filament {filament_id} is already {status}",
                     step_id.get()
                 )
             }
@@ -1436,6 +1460,114 @@ impl ParcaiDb {
             });
         }
         self.index_status(filament_id, step_id, "FAILED")
+    }
+
+    /// Step ids still PENDING on this filament, oldest first. The CLI calls
+    /// these Unknown: the call's outcome has not been recorded.
+    pub fn pending_step_ids(&self, filament_id: FilamentId) -> Result<Vec<u64>, DbError> {
+        if !self.filament_exists(filament_id)? {
+            return Ok(Vec::new());
+        }
+        let file = self.file(filament_id)?;
+        let mut stmt = file.prepare(
+            "SELECT step_id FROM steps WHERE filament_id = ?1 AND status = 'PENDING' ORDER BY step_id",
+        )?;
+        let rows = stmt.query_map(params![filament_id.to_string()], |row| row.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row? as u64);
+        }
+        Ok(out)
+    }
+
+    /// Operator conclusion for one Unknown step. Only a PENDING step moves,
+    /// and only to COMMITTED or FAILED. A pending undo is discarded when the
+    /// operator says the call did not land, and becomes undoable when they
+    /// say it did.
+    pub fn resolve_step(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+        outcome: OperatorResolution,
+    ) -> Result<(), DbError> {
+        let status = self.step_status(filament_id, step_id)?;
+        match status.as_deref() {
+            None => {
+                return Err(DbError::StepNotFound {
+                    filament_id,
+                    step_id,
+                })
+            }
+            Some("PENDING") => {}
+            Some(status) => {
+                return Err(DbError::StepSettled {
+                    filament_id,
+                    step_id,
+                    status: status.to_string(),
+                })
+            }
+        }
+        match outcome {
+            OperatorResolution::Committed => {
+                self.commit_step(
+                    filament_id,
+                    step_id,
+                    &serde_json::json!({"resolved_by": "operator"}),
+                )?;
+                self.settle_compensation(filament_id, step_id, "RESOLVED")
+            }
+            OperatorResolution::Failed => {
+                self.fail_step(
+                    filament_id,
+                    step_id,
+                    "operator resolved this step as not applied",
+                )?;
+                self.settle_compensation(filament_id, step_id, "DISCARDED")
+            }
+        }
+    }
+
+    fn step_status(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+    ) -> Result<Option<String>, DbError> {
+        if !self.filament_exists(filament_id)? {
+            return Ok(None);
+        }
+        let file = self.file(filament_id)?;
+        let status = file
+            .query_row(
+                "SELECT status FROM steps WHERE filament_id = ?1 AND step_id = ?2",
+                params![filament_id.to_string(), step_id.get()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(status)
+    }
+
+    /// Move a still-pending undo to `RESOLVED` or `DISCARDED`. A Pivot row is
+    /// left alone: the operator did not ask to invent an inverse.
+    fn settle_compensation(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+        status: &str,
+    ) -> Result<(), DbError> {
+        let now = now_secs();
+        let sql = if status == "RESOLVED" {
+            "UPDATE compensations
+             SET status = 'RESOLVED', handle_id = action_token,
+                 undo_idempotency_token = 'undo-' || action_token, resolved_at = ?1
+             WHERE filament_id = ?2 AND step_id = ?3 AND status = 'PENDING'"
+        } else {
+            "UPDATE compensations
+             SET status = 'DISCARDED', resolved_at = ?1
+             WHERE filament_id = ?2 AND step_id = ?3 AND status = 'PENDING'"
+        };
+        self.file(filament_id)?
+            .execute(sql, params![now, filament_id.to_string(), step_id.get()])?;
+        Ok(())
     }
 
     /// Append an execution or verification probe attempt to `step_attempts`.
