@@ -138,3 +138,96 @@ fn run_instances_carries_the_runtime_token_and_maps_to_its_probe_and_inverse() {
     assert_eq!(inverse_arguments(&call, &probed), Some(terminate));
     assert_eq!(inverse_arguments(&call, &json!({"Reservations": []})), None);
 }
+
+fn change_records(zone: &str, batch: &serde_json::Value) -> serde_json::Value {
+    json!({"cli_command": format!(
+        "aws route53 change-resource-record-sets --hosted-zone-id {zone} --change-batch '{}'",
+        serde_json::to_string(batch).unwrap()
+    )})
+}
+
+#[test]
+fn only_a_route53_change_batch_of_creates_is_invertible() {
+    // Owner 2026-11-08: invertible only where the inverse needs no prior
+    // value. Route 53 CREATE fails if the record already exists, so deleting
+    // it later can only remove what the agent made; UPSERT may overwrite a
+    // record that existed before the agent, so it is a Pivot. Setup:
+    // change-resource-record-sets calls in each form an agent might send.
+    // Success: one call in one hosted zone whose inline JSON batch holds only
+    // CREATE changes is CreateRecords; UPSERT, DELETE, a mixed batch, a
+    // lowercase action, an empty batch, a missing zone, a file:// or shorthand
+    // batch, every region, or a second command in the request is a Pivot.
+    // Listing records is Observe.
+    let record = json!({"Name": "app.example.com.", "Type": "A", "TTL": 300, "ResourceRecords": [{"Value": "192.0.2.1"}]});
+    let batch = |actions: &[&str]| json!({"Changes": actions.iter().map(|action| json!({"Action": action, "ResourceRecordSet": record})).collect::<Vec<_>>()});
+    assert_eq!(
+        classify(&change_records("Z1", &batch(&["CREATE"]))),
+        CallClass::CreateRecords
+    );
+    assert_eq!(
+        classify(&change_records("Z1", &batch(&["CREATE", "CREATE"]))),
+        CallClass::CreateRecords
+    );
+    for actions in [
+        &["UPSERT"][..],
+        &["DELETE"],
+        &["CREATE", "UPSERT"],
+        &["create"],
+        &[],
+    ] {
+        assert_eq!(
+            classify(&change_records("Z1", &batch(actions))),
+            CallClass::Pivot,
+            "{actions:?}"
+        );
+    }
+    let create = serde_json::to_string(&batch(&["CREATE"])).unwrap();
+    for pivot in [
+        json!({"cli_command": format!("aws route53 change-resource-record-sets --change-batch '{create}'")}),
+        json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch file://batch.json"}),
+        json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch Changes=[{Action=CREATE}]"}),
+        json!({"cli_command": format!("aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{create}' --region *")}),
+        json!({"cli_command": [
+            format!("aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{create}'"),
+            "aws route53 list-resource-record-sets --hosted-zone-id Z1".to_string(),
+        ]}),
+    ] {
+        assert_eq!(classify(&pivot), CallClass::Pivot, "{pivot}");
+    }
+    assert_eq!(
+        classify(
+            &json!({"cli_command": "aws route53 list-resource-record-sets --hosted-zone-id Z1"})
+        ),
+        CallClass::Observe
+    );
+}
+
+#[test]
+fn a_route53_create_is_undone_by_deleting_the_same_records() {
+    // Locked invariant: compensation is the mapped inverse, and Tombstone
+    // Undo allows a hard delete here because a live DNS record keeps acting.
+    // Setup: a CREATE batch of two records with a comment, and the
+    // ChangeInfo response Route 53 returns. Success: the inverse is one
+    // change-resource-record-sets in the same zone whose batch DELETEs exactly
+    // those record sets, unchanged and in order, without the comment; it
+    // needs nothing from the response.
+    let first = json!({"Name": "app.example.com.", "Type": "A", "TTL": 300, "ResourceRecords": [{"Value": "192.0.2.1"}]});
+    let second = json!({"Name": "www.example.com.", "Type": "CNAME", "TTL": 60, "ResourceRecords": [{"Value": "app.example.com"}]});
+    let call = change_records(
+        "Z1",
+        &json!({"Comment": "agent", "Changes": [
+            {"Action": "CREATE", "ResourceRecordSet": first},
+            {"Action": "CREATE", "ResourceRecordSet": second},
+        ]}),
+    );
+    let undo = change_records(
+        "Z1",
+        &json!({"Changes": [
+            {"Action": "DELETE", "ResourceRecordSet": first},
+            {"Action": "DELETE", "ResourceRecordSet": second},
+        ]}),
+    );
+    let response = json!({"ChangeInfo": {"Id": "/change/C1", "Status": "PENDING"}});
+    assert_eq!(inverse_arguments(&call, &response), Some(undo.clone()));
+    assert_eq!(inverse_arguments(&call, &json!({})), Some(undo));
+}

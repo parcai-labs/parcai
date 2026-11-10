@@ -12,6 +12,11 @@ pub enum CallClass {
     /// One `aws ec2 run-instances` in one region. `--client-token` carries
     /// the idempotency token; the inverse is `terminate-instances`.
     RunInstances,
+    /// One `aws route53 change-resource-record-sets` in one hosted zone whose
+    /// inline JSON batch holds only `CREATE` changes. Route 53 rejects a
+    /// `CREATE` of a record that exists, so the inverse `DELETE` of the same
+    /// record sets removes only what this call made. No token slot.
+    CreateRecords,
     /// Anything else, including batches and `--region *` with a write.
     Pivot,
 }
@@ -44,6 +49,14 @@ pub fn classify(arguments: &Value) -> CallClass {
                 && command.volumes_end_with_instance() =>
         {
             CallClass::RunInstances
+        }
+        [command]
+            if command.service == "route53"
+                && command.operation == "change-resource-record-sets"
+                && !command.every_region()
+                && command.deleted_records().is_some() =>
+        {
+            CallClass::CreateRecords
         }
         _ => CallClass::Pivot,
     }
@@ -79,9 +92,15 @@ pub fn probe_arguments(arguments: &Value, token: &str) -> Value {
     cli_command(&words)
 }
 
-/// The `call_aws` arguments that terminate the instances in `response`, the
-/// API JSON of run-instances or of the probe. `None` if it names none.
+/// The `call_aws` arguments that undo an invertible call. For run-instances,
+/// terminate the instances in `response`, the API JSON of run-instances or of
+/// the probe; `None` if it names none. For a Route 53 `CREATE` batch, delete
+/// the same record sets; `response` is not needed.
 pub fn inverse_arguments(arguments: &Value, response: &Value) -> Option<Value> {
+    let command = single(arguments);
+    if command.service == "route53" {
+        return command.deleted_records();
+    }
     let started = response.get("Instances").into_iter().chain(
         response
             .get("Reservations")
@@ -100,7 +119,7 @@ pub fn inverse_arguments(arguments: &Value, response: &Value) -> Option<Value> {
     }
     let mut words = words(&["aws", "ec2", "terminate-instances", "--instance-ids"]);
     words.extend(ids);
-    words.extend(single(arguments).region_words());
+    words.extend(command.region_words());
     Some(cli_command(&words))
 }
 
@@ -112,7 +131,7 @@ fn single(arguments: &Value) -> Command {
     command
         .and_then(Value::as_str)
         .and_then(Command::parse)
-        .expect("a call classified as RunInstances")
+        .expect("a call classified as invertible")
 }
 
 fn words(words: &[&str]) -> Vec<String> {
@@ -177,6 +196,41 @@ impl Command {
                 Some(ebs) => ebs.get("DeleteOnTermination") == Some(&Value::Bool(true)),
             })
         })
+    }
+
+    /// The change-resource-record-sets that deletes every record set this
+    /// call creates. `None` unless there is exactly one hosted zone and one
+    /// inline JSON batch whose changes are all `CREATE`, at least one.
+    fn deleted_records(&self) -> Option<Value> {
+        let [zone] = self.values("--hosted-zone-id").try_into().ok()?;
+        let [batch] = self.values("--change-batch").try_into().ok()?;
+        let batch: Value = serde_json::from_str(&batch).ok()?;
+        let changes = batch.get("Changes")?.as_array()?;
+        if zone.is_empty() || changes.is_empty() {
+            return None;
+        }
+        let deletes = changes
+            .iter()
+            .map(|change| match change.get("Action") {
+                Some(Value::String(action)) if action == "CREATE" => Some(serde_json::json!({
+                    "Action": "DELETE",
+                    "ResourceRecordSet": change.get("ResourceRecordSet")?,
+                })),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let batch = serde_json::json!({ "Changes": deletes }).to_string();
+        let mut words = words(&[
+            "aws",
+            "route53",
+            "change-resource-record-sets",
+            "--hosted-zone-id",
+            &zone,
+            "--change-batch",
+            &batch,
+        ]);
+        words.extend(self.region_words());
+        Some(cli_command(&words))
     }
 
     /// Every value given for `flag`, as `flag value` or `flag=value`.
