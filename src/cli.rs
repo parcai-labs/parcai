@@ -180,7 +180,9 @@ Environment:
   PARCAI_DB           Path to the step log. Required by every command except help.
   PARCAI_PORT         Port for spin when --port is not given. Default 8080.
   PARCAI_IDLE_SECS    Seconds with no call before an unlabeled harness gets a new filament. Default 60.
-  PARCAI_DOWNSTREAMS  Upstream MCP server commands, separated by \";;\". Default: mcp-server beside parcai.
+  PARCAI_DOWNSTREAMS  Upstream MCP servers, separated by \";;\": a command to start, or an https URL
+                      with bearer_env=NAME or header_env=NAME naming the variable that holds its key.
+                      Default: mcp-server beside parcai.
 
 Examples:
   PARCAI_DB=./parcai.db parcai spin --port 9000

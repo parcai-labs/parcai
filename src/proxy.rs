@@ -248,33 +248,22 @@ fn error_reply(id: &Value, code: i32, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
 }
 
-/// Commands for the downstream adapter servers.
+/// The upstream MCP servers.
 ///
-/// `PARCAI_DOWNSTREAMS` is one or more commands separated by `;;`.
-/// When it is unset, parcai starts `mcp-server` beside its own binary.
-pub fn downstream_commands() -> Vec<Vec<String>> {
-    let raw = std::env::var("PARCAI_DOWNSTREAMS").unwrap_or_default();
-    let commands: Vec<Vec<String>> = raw
-        .split(";;")
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-        .map(|command| {
-            command
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .filter(|argv| !argv.is_empty())
-        .collect();
-    if !commands.is_empty() {
-        return commands;
+/// `PARCAI_DOWNSTREAMS` is one or more entries separated by `;;`; see
+/// [`parse_upstreams`]. When it is unset, parcai starts `mcp-server` beside
+/// its own binary.
+pub fn configured_upstreams() -> Result<Vec<Upstream>, String> {
+    let entries = parse_upstreams(&std::env::var("PARCAI_DOWNSTREAMS").unwrap_or_default())?;
+    if !entries.is_empty() {
+        return Ok(entries);
     }
     let sibling = std::env::current_exe()
         .ok()
         .and_then(|path| path.parent().map(|dir| dir.join("mcp-server")))
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| "mcp-server".to_string());
-    vec![vec![sibling]]
+    Ok(vec![Upstream::Local(vec![sibling])])
 }
 
 /// One `PARCAI_DOWNSTREAMS` entry.
@@ -355,6 +344,118 @@ fn loopback(url: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1")
 }
 
+/// A hosted MCP server reached over Streamable HTTP. One request at a time,
+/// like a local [`Downstream`].
+pub struct RemoteUpstream {
+    url: String,
+    authorization: Option<String>,
+    agent: ureq::Agent,
+    session: Option<String>,
+    protocol_version: Option<String>,
+}
+
+impl RemoteUpstream {
+    /// `authorization` is the whole `Authorization` header value, if any.
+    pub fn new(url: String, authorization: Option<String>) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            url,
+            authorization,
+            agent,
+            session: None,
+            protocol_version: None,
+        }
+    }
+
+    /// POST one JSON-RPC line and return the reply line. A notification
+    /// returns an empty string. Errors name the URL, never the key.
+    pub fn exchange(&mut self, line: &str) -> Result<String, String> {
+        let fail = |why: String| format!("downstream {}: {why}", self.url);
+        let request: Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        let mut post = self
+            .agent
+            .post(&self.url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Mcp-Method", method);
+        if let Some(name) = request.pointer("/params/name").and_then(Value::as_str) {
+            post = post.header("Mcp-Name", name);
+        }
+        if let Some(authorization) = &self.authorization {
+            post = post.header("Authorization", authorization);
+        }
+        if let Some(session) = &self.session {
+            post = post.header("Mcp-Session-Id", session);
+        }
+        if let Some(version) = &self.protocol_version {
+            post = post.header("MCP-Protocol-Version", version);
+        }
+        let mut response = post
+            .content_type("application/json")
+            .send(line)
+            .map_err(|e| fail(e.to_string()))?;
+        let status = response.status().as_u16();
+        if status >= 400 {
+            return Err(fail(format!("HTTP {status}")));
+        }
+        let header = |name: &str| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        };
+        if let Some(session) = header("Mcp-Session-Id") {
+            self.session = Some(session);
+        }
+        let streamed =
+            header("Content-Type").is_some_and(|kind| kind.contains("text/event-stream"));
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| fail(e.to_string()))?;
+        let Some(id) = request.get("id") else {
+            return Ok(String::new());
+        };
+        let reply = if streamed {
+            reply_in_stream(&body, id).ok_or_else(|| fail("stream ended without a reply".into()))?
+        } else {
+            body.trim().to_string()
+        };
+        if method == "initialize" {
+            self.protocol_version = serde_json::from_str::<Value>(&reply)
+                .ok()
+                .and_then(|reply| {
+                    reply
+                        .pointer("/result/protocolVersion")?
+                        .as_str()
+                        .map(str::to_string)
+                });
+        }
+        Ok(reply)
+    }
+}
+
+/// The `data` of the first server-sent event that is the response to `id`.
+fn reply_in_stream(body: &str, id: &Value) -> Option<String> {
+    body.replace("\r\n", "\n").split("\n\n").find_map(|event| {
+        let data: Vec<&str> = event
+            .lines()
+            .filter_map(|line| line.strip_prefix("data:"))
+            .map(|data| data.strip_prefix(' ').unwrap_or(data))
+            .collect();
+        let data = data.join("\n");
+        let message: Value = serde_json::from_str(&data).ok()?;
+        let answers = message.get("id") == Some(id)
+            && (message.get("result").is_some() || message.get("error").is_some());
+        answers.then_some(data)
+    })
+}
+
 /// The `Authorization` header value for `source`, read through `env` once
 /// at start. Errors name the variable and never echo a value.
 pub fn authorization(
@@ -379,8 +480,12 @@ struct Downstream {
 }
 
 impl Downstream {
-    fn spawn(argv: &[String]) -> Result<Self, String> {
+    /// Start `argv` with parcai's environment minus the `hidden` variables.
+    fn spawn(argv: &[String], hidden: &[&str]) -> Result<Self, String> {
         let mut command = Command::new(&argv[0]);
+        for name in hidden {
+            command.env_remove(name);
+        }
         command
             .args(&argv[1..])
             .stdin(Stdio::piped())
@@ -414,6 +519,35 @@ impl Downstream {
         }
         Ok(response.trim().to_string())
     }
+
+    /// Send a notification. MCP servers do not answer one.
+    fn notify(&mut self, line: &str) -> Result<(), String> {
+        let stdin = self.stdin.as_mut().ok_or("downstream is closed")?;
+        writeln!(stdin, "{line}").map_err(|error| error.to_string())?;
+        stdin.flush().map_err(|error| error.to_string())
+    }
+}
+
+/// A started upstream, local or hosted.
+enum Link {
+    Local(Downstream),
+    Remote(RemoteUpstream),
+}
+
+impl Link {
+    fn exchange(&mut self, line: &str) -> Result<String, String> {
+        match self {
+            Link::Local(downstream) => downstream.exchange(line),
+            Link::Remote(remote) => remote.exchange(line),
+        }
+    }
+
+    fn notify(&mut self, line: &str) -> Result<(), String> {
+        match self {
+            Link::Local(downstream) => downstream.notify(line),
+            Link::Remote(remote) => remote.exchange(line).map(drop),
+        }
+    }
 }
 
 impl Drop for Downstream {
@@ -424,16 +558,52 @@ impl Drop for Downstream {
     }
 }
 
-/// Start the downstream adapters and learn which tools each one lists.
+/// Start the configured upstreams and learn which tools each one lists.
 pub fn start_downstreams() -> Result<(Proxy, Forward), String> {
-    let commands = downstream_commands();
-    let mut downstreams = Vec::with_capacity(commands.len());
+    start_upstreams(configured_upstreams()?, |name| std::env::var(name).ok())
+}
+
+/// Start local upstreams, connect to hosted ones, and learn their tools.
+/// Hosted keys are read through `env` here, once. No local upstream sees a
+/// variable that any entry names as a key source.
+pub fn start_upstreams(
+    entries: Vec<Upstream>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(Proxy, Forward), String> {
+    let hidden: Vec<&str> = entries
+        .iter()
+        .filter_map(|entry| match entry {
+            Upstream::Remote {
+                key: Some(KeySource::BearerEnv(name) | KeySource::HeaderEnv(name)),
+                ..
+            } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut downstreams = Vec::with_capacity(entries.len());
     let mut proxy = Proxy::new();
-    for (index, argv) in commands.iter().enumerate() {
-        let mut downstream = Downstream::spawn(argv)?;
+    for (index, entry) in entries.iter().enumerate() {
+        let mut downstream = match entry {
+            Upstream::Local(argv) => Link::Local(Downstream::spawn(argv, &hidden)?),
+            Upstream::Remote { url, key } => {
+                let authorization = key
+                    .as_ref()
+                    .map(|key| authorization(key, &env))
+                    .transpose()
+                    .map_err(|error| format!("downstream {url}: {error}"))?;
+                Link::Remote(RemoteUpstream::new(url.clone(), authorization))
+            }
+        };
         downstream.exchange(
-            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}).to_string(),
+            &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "parcai", "version": env!("CARGO_PKG_VERSION")}
+            }})
+            .to_string(),
         )?;
+        downstream
+            .notify(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())?;
         let listed = downstream
             .exchange(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())?;
         let listed: Value = serde_json::from_str(&listed).map_err(|error| error.to_string())?;
