@@ -181,6 +181,9 @@ where
                         return Ok((output, compensation));
                     }
                     ProbeOutcome::Indeterminate => {
+                        if let Some((filament_id, step_id)) = step {
+                            log.mark_unknown(filament_id, step_id)?;
+                        }
                         let compensation = leave_pending(undo.take());
                         return Ok((Err(error), compensation));
                     }

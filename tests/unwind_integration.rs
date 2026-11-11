@@ -274,8 +274,7 @@ fn unwind_refuses_to_walk_past_a_pending_step() {
 
     let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
     assert!(
-        plan.message
-            .contains("Step 2 may or may not have landed. Check it by hand."),
+        plan.message.contains("Step 2 is still in flight."),
         "{}",
         plan.message
     );
@@ -287,6 +286,61 @@ fn unwind_refuses_to_walk_past_a_pending_step() {
     assert_eq!(report.halted_at, Some(2));
     assert_eq!(adapter.ec2.borrow().len(), 1);
     assert!(adapter.dns.borrow().is_empty());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unwind_stops_at_an_unknown_step_even_with_force() {
+    // Owner 2026-11-10: --force passes Pivots and does not pass an UNKNOWN
+    // step. Setup: a committed instance, then a step marked UNKNOWN. Success:
+    // force-all undoes nothing, names the step, and leaves the instance.
+    let (dir, mut log, filament_id, adapter) = open_log("unknown-halt");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    let args = canonical_json("{}").unwrap();
+    let target = ActionTarget {
+        adapter_id: "demo",
+        operation: "send_email",
+        args: &args,
+        resource_urn: "demo:send_email",
+    };
+    log.record_pending_step(
+        StepInsert {
+            filament_id,
+            step_id: StepId::new(2).unwrap(),
+            credential_id: "demo",
+            target: &target,
+            idempotency_token: "step-2",
+            action_hash: "hash-2",
+            policy_reason: None,
+            duplicate_of: None,
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    assert_eq!(log.mark_pending_unknown(filament_id).unwrap(), vec![2]);
+
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::ForceAll).unwrap();
+    assert!(
+        plan.message
+            .contains("Step 2 may or may not have landed. Check it by hand."),
+        "{}",
+        plan.message
+    );
+    let report = unwind_filament(
+        &adapter,
+        &mut log,
+        filament_id,
+        UnwindRequest {
+            keep_through: None,
+            pivots: PivotPass::ForceAll,
+        },
+    )
+    .unwrap();
+    assert!(inverses(&report).is_empty());
+    assert_eq!(report.halted_at, Some(2));
+    assert_eq!(adapter.ec2.borrow().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

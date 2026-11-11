@@ -377,8 +377,8 @@ step: everything already done stays done. Use `parcai unwind` to undo. Asks for
 `y` first.
 
 Without --now, the call already in flight is left to finish. --now does not
-kill a process. It stops waiting, leaves that call Unknown (still PENDING),
-and prints the step ids. Check each one by hand, then `parcai resolve`.
+kill a process. It marks each in-flight step UNKNOWN and prints those step
+ids. Check each one by hand, then `parcai resolve`.
 
 Example:
   parcai sever <filament_id>
@@ -388,9 +388,9 @@ Example:
 const RESOLVE: &str = "\
 Usage: parcai resolve <filament_id> <step> (--committed | --failed)
 
-Marks one Unknown step, which is a step still PENDING, as COMMITTED or FAILED
-after you have checked it by hand. A step that is already COMMITTED, FAILED,
-or BLOCKED is rejected. Asks for `y` first.
+Marks one UNKNOWN step COMMITTED or FAILED after you have checked it by
+hand. A step that is still PENDING, or already COMMITTED, FAILED, or BLOCKED,
+is rejected. Asks for `y` first.
 
 Example:
   parcai resolve <filament_id> 4 --committed

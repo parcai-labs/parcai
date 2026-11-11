@@ -80,10 +80,17 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<'_, C> {
 
     fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
         let absent = ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone());
+        // Absent means a read found the write missing. A tool with no read
+        // cannot say that, so a lost response stays unknown and is not retried.
         if envelope.operation != "call_aws"
             || aws_cli::classify(&envelope.payload) != CallClass::RunInstances
         {
-            return absent;
+            return ProbeResult {
+                outcome: ProbeOutcome::Indeterminate,
+                resource_ref: envelope.resource_ref.clone(),
+                provider_state: Value::Null,
+                detail: "no read-after-write probe".into(),
+            };
         }
         let Some(token) = envelope.idempotency_token() else {
             return ProbeResult {

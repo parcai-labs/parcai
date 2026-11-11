@@ -5,7 +5,8 @@
 //! - Filament file tables: `filaments`, `steps`, `step_attempts`, `compensations`,
 //!   `filament_controls`. Registry tables: `filaments`, `action_index`.
 //! - Triggers enforce immutability: forbid `DELETE`, forbid attempt updates,
-//!   and restrict status updates to a single `PENDING -> COMMITTED | FAILED` transition.
+//!   and restrict status updates to `PENDING -> UNKNOWN | COMMITTED | FAILED`
+//!   and `UNKNOWN -> COMMITTED | FAILED`.
 //! - Partial unique index on `idempotency_token` (excluding `BLOCKED` rows).
 //! - Partial unique index on `(credential_id, action_hash)` for `PENDING` allowed rows,
 //!   rejecting concurrent identical mutations in Enforcing mode.
@@ -28,6 +29,8 @@ use crate::hashing::{ActionTarget, FilamentId, StepId};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepStatus {
     Pending,
+    /// The attempt ended and Parcai cannot say whether the write landed.
+    Unknown,
     Committed,
     Failed,
     Blocked,
@@ -37,6 +40,7 @@ impl StepStatus {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Pending => "PENDING",
+            Self::Unknown => "UNKNOWN",
             Self::Committed => "COMMITTED",
             Self::Failed => "FAILED",
             Self::Blocked => "BLOCKED",
@@ -50,6 +54,7 @@ impl std::str::FromStr for StepStatus {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "PENDING" => Ok(Self::Pending),
+            "UNKNOWN" => Ok(Self::Unknown),
             "COMMITTED" => Ok(Self::Committed),
             "FAILED" => Ok(Self::Failed),
             "BLOCKED" => Ok(Self::Blocked),
@@ -159,6 +164,16 @@ pub trait StepSink {
         Ok(())
     }
 
+    /// PENDING -> UNKNOWN. The in-memory stack has no step row.
+    fn mark_unknown(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        let _ = (filament_id, step_id);
+        Ok(())
+    }
+
     /// Append one execute or probe row for a step that [`Self::begin_step`] wrote.
     ///
     /// The in-memory compensation stack no-ops. [`ParcaiDb`] writes `step_attempts`.
@@ -207,6 +222,15 @@ impl StepSink for ParcaiDb {
                 .fail_step(filament_id, step_id, &format!("{error:?}"))
                 .map_err(step_log_adapter_error),
         }
+    }
+
+    fn mark_unknown(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+    ) -> Result<(), crate::adapter::AdapterError> {
+        self.mark_step_unknown(filament_id, step_id)
+            .map_err(step_log_adapter_error)
     }
 
     fn append_attempt(
@@ -395,7 +419,7 @@ impl fmt::Display for DbError {
             } => {
                 write!(
                     f,
-                    "step {} on filament {filament_id} is already {status}",
+                    "step {} on filament {filament_id} is {status}; resolve only closes an UNKNOWN step",
                     step_id.get()
                 )
             }
@@ -957,11 +981,15 @@ fn create_schema(conn: &Connection) -> Result<(), DbError> {
                 SELECT RAISE(ABORT, 'step log entries are immutable');
             END;
 
-            CREATE TRIGGER IF NOT EXISTS forbid_step_revert
+            DROP TRIGGER IF EXISTS forbid_step_revert;
+            CREATE TRIGGER forbid_step_revert
             BEFORE UPDATE OF status ON steps
-            WHEN OLD.status != 'PENDING'
+            WHEN NOT (
+                (OLD.status = 'PENDING' AND NEW.status IN ('UNKNOWN', 'COMMITTED', 'FAILED'))
+                OR (OLD.status = 'UNKNOWN' AND NEW.status IN ('COMMITTED', 'FAILED'))
+            )
             BEGIN
-                SELECT RAISE(ABORT, 'step status transition allowed only from PENDING');
+                SELECT RAISE(ABORT, 'step status can leave PENDING for UNKNOWN, COMMITTED, or FAILED, and UNKNOWN only for COMMITTED or FAILED');
             END;
 
             CREATE TRIGGER IF NOT EXISTS forbid_attempt_delete
@@ -1480,7 +1508,40 @@ impl ParcaiDb {
         Ok(out)
     }
 
-    /// Operator conclusion for one Unknown step. Only a PENDING step moves,
+    /// Move every in-flight step on this filament to UNKNOWN. Returns those
+    /// step ids, oldest first. A late `dispatch` finish no longer matches them.
+    pub fn mark_pending_unknown(&self, filament_id: FilamentId) -> Result<Vec<u64>, DbError> {
+        let ids = self.pending_step_ids(filament_id)?;
+        for step in &ids {
+            let Some(step_id) = StepId::new(*step) else {
+                continue;
+            };
+            self.mark_step_unknown(filament_id, step_id)?;
+        }
+        Ok(ids)
+    }
+
+    /// PENDING -> UNKNOWN. The attempt is over and the write may or may not
+    /// have landed. Compensation stays pending for a later resolve.
+    pub fn mark_step_unknown(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+    ) -> Result<(), DbError> {
+        let count = self.file(filament_id)?.execute(
+            "UPDATE steps SET status = 'UNKNOWN' WHERE filament_id = ?1 AND step_id = ?2 AND status = 'PENDING'",
+            params![filament_id.to_string(), step_id.get()],
+        )?;
+        if count == 0 {
+            return Err(DbError::StepNotFound {
+                filament_id,
+                step_id,
+            });
+        }
+        self.index_status(filament_id, step_id, "UNKNOWN")
+    }
+
+    /// Operator conclusion for one Unknown step. Only an UNKNOWN step moves,
     /// and only to COMMITTED or FAILED. A pending undo is discarded when the
     /// operator says the call did not land, and becomes undoable when they
     /// say it did.
@@ -1498,7 +1559,7 @@ impl ParcaiDb {
                     step_id,
                 })
             }
-            Some("PENDING") => {}
+            Some("UNKNOWN") => {}
             Some(status) => {
                 return Err(DbError::StepSettled {
                     filament_id,
@@ -1507,21 +1568,35 @@ impl ParcaiDb {
                 })
             }
         }
+        let (status, output) = match outcome {
+            OperatorResolution::Committed => (
+                "COMMITTED",
+                serde_json::json!({"resolved_by": "operator"}).to_string(),
+            ),
+            OperatorResolution::Failed => (
+                "FAILED",
+                serde_json::json!({"error": "operator resolved this step as not applied"})
+                    .to_string(),
+            ),
+        };
+        let now = now_secs();
+        let count = self.file(filament_id)?.execute(
+            "UPDATE steps SET status = ?1, output_json = ?2, resolved_at = ?3
+             WHERE filament_id = ?4 AND step_id = ?5 AND status = 'UNKNOWN'",
+            params![status, output, now, filament_id.to_string(), step_id.get()],
+        )?;
+        if count == 0 {
+            return Err(DbError::StepNotFound {
+                filament_id,
+                step_id,
+            });
+        }
+        self.index_status(filament_id, step_id, status)?;
         match outcome {
             OperatorResolution::Committed => {
-                self.commit_step(
-                    filament_id,
-                    step_id,
-                    &serde_json::json!({"resolved_by": "operator"}),
-                )?;
                 self.settle_compensation(filament_id, step_id, "RESOLVED")
             }
             OperatorResolution::Failed => {
-                self.fail_step(
-                    filament_id,
-                    step_id,
-                    "operator resolved this step as not applied",
-                )?;
                 self.settle_compensation(filament_id, step_id, "DISCARDED")
             }
         }
@@ -1936,14 +2011,20 @@ impl ParcaiDb {
         }
         drop(stmt);
         let mut pending_sql = String::from(
-            "SELECT step_id, operation FROM steps WHERE filament_id = ?1 AND status = 'PENDING'",
+            "SELECT step_id, operation, status FROM steps WHERE filament_id = ?1 AND status IN ('PENDING', 'UNKNOWN')",
         );
         if after_step_id.is_some() {
             pending_sql.push_str(" AND step_id > ?2");
         }
         let mut pending_stmt = file.prepare(&pending_sql)?;
-        let map_row = |row: &rusqlite::Row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?));
-        let pending_rows: Vec<(i64, String)> = if let Some(step) = after_step_id {
+        let map_row = |row: &rusqlite::Row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        };
+        let open_rows: Vec<(i64, String, String)> = if let Some(step) = after_step_id {
             pending_stmt
                 .query_map(params![run, step.get()], map_row)?
                 .collect::<Result<Vec<_>, _>>()?
@@ -1952,16 +2033,16 @@ impl ParcaiDb {
                 .query_map(params![run], map_row)?
                 .collect::<Result<Vec<_>, _>>()?
         };
-        let pending_ids: std::collections::HashSet<u64> = pending_rows
+        let open_ids: std::collections::HashSet<u64> = open_rows
             .iter()
-            .map(|(step_id, _)| *step_id as u64)
+            .map(|(step_id, _, _)| *step_id as u64)
             .collect();
-        out.retain(|row| !pending_ids.contains(&row.step_id));
-        for (step_id, operation) in pending_rows {
+        out.retain(|row| !open_ids.contains(&row.step_id));
+        for (step_id, operation, status) in open_rows {
             out.push(UnwindRow {
                 step_id: step_id as u64,
                 action_token: String::new(),
-                status: "PENDING".into(),
+                status,
                 operation,
                 handle: None,
             });

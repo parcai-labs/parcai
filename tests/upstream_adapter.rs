@@ -128,6 +128,36 @@ fn a_call_aws_create_dns_batch_registers_a_delete_of_the_same_records() {
 }
 
 #[test]
+fn a_lost_call_with_no_read_is_not_sent_again() {
+    // A tool with no read-after-write check must not be retried: Absent would
+    // mean "looked, and the write is not there." Setup: Route 53 CREATE, then
+    // the upstream drops the response, and a second reply is waiting if
+    // dispatch sends again. Success: one tools/call, and the undo stays pending.
+    let create = json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{\"Changes\":[{\"Action\":\"CREATE\",\"ResourceRecordSet\":{\"Name\":\"app.example.com.\",\"Type\":\"A\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"192.0.2.1\"}]}}]}'"});
+    let lost = Err(AdapterError::Execution {
+        adapter_id: "mcp.example".into(),
+        detail: "connection reset".into(),
+    });
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![lost, Ok(json!({"content": [], "isError": false}))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let envelope = DispatchEnvelope::new("mcp.example", "call_aws", "aws:route53:Z1", create);
+    let dispatched = dispatch(&adapter, &mut log, envelope, "tok-lost", None).unwrap();
+    assert_eq!(upstream.calls.lock().unwrap().len(), 1);
+    assert!(
+        matches!(
+            dispatched.compensation,
+            parcai::dispatch::CompensationStatus::Pending(_)
+        ),
+        "{:?}",
+        dispatched.compensation
+    );
+}
+
+#[test]
 fn an_unknown_upstream_tool_is_a_pivot_and_still_runs() {
     // Locked invariant: a tool with no mapped inverse is a Pivot. Setup: a
     // tool name the bundled specs do not know. Success: register_compensation

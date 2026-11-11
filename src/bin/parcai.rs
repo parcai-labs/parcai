@@ -126,14 +126,14 @@ fn main() -> ExitCode {
 }
 
 fn print_unknown_steps(database: &std::path::Path, filament_id: FilamentId) {
-    let log = match ParcaiDb::open_readonly(database) {
+    let log = match ParcaiDb::open(database) {
         Ok(log) => log,
         Err(error) => {
             eprintln!("PARCAI_DB: {error}");
             return;
         }
     };
-    match log.pending_step_ids(filament_id) {
+    match log.mark_pending_unknown(filament_id) {
         Ok(steps) => println!("{}", unknown_steps_line(&steps)),
         Err(error) => eprintln!("PARCAI_DB: {error}"),
     }

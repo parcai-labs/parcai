@@ -1097,8 +1097,8 @@ fn lost_response_indeterminate_probe_does_not_retry() {
     // Protects "retry only when it is safe" (Section 2.3). If the probe cannot
     // tell applied from absent, dispatch must not send the mutation again.
     // Setup: execute reports a connection reset and the probe stays indeterminate.
-    // Success: one execute, one probe, the step stays PENDING (so a later
-    // recovery can probe it), and the undo stays pending.
+    // Success: one execute, one probe, the step is UNKNOWN (the attempt ended
+    // and the write may or may not have landed), and the undo stays pending.
     let (mut log, filament_id) = open_lost_response_log("indeterminate");
     let adapter = LostResponseAdapter::new(LostResponseScript::ProbeIndeterminate);
     let token = "token_lost_unknown";
@@ -1117,7 +1117,7 @@ fn lost_response_indeterminate_probe_does_not_retry() {
     ));
 
     let step = log.get_step(filament_id, StepId::FIRST).unwrap().unwrap();
-    assert_eq!(step.status, StepStatus::Pending);
+    assert_eq!(step.status, StepStatus::Unknown);
     let attempts = log.get_attempts(filament_id, StepId::FIRST).unwrap();
     assert_eq!(
         attempts.iter().map(|row| row.kind).collect::<Vec<_>>(),
@@ -1127,11 +1127,10 @@ fn lost_response_indeterminate_probe_does_not_retry() {
 
 #[test]
 fn resolve_closes_only_a_pending_step() {
-    // Owner 2026-11-10: an Unknown step is still PENDING. `parcai resolve`
-    // may mark it COMMITTED or FAILED. Setup: two pending steps, one with a
-    // pending undo. Success: --failed and --committed each close their step,
-    // the undo follows that conclusion, and a second resolve of a settled
-    // step is rejected by name.
+    // Owner 2026-11-10: `parcai resolve` closes an UNKNOWN step only. Setup:
+    // two pending steps with undos. Success: resolve refuses them while they
+    // are still PENDING; after sever --now marks them UNKNOWN, --failed and
+    // --committed each close their step, and a second resolve is rejected.
     let temp_dir = std::env::temp_dir().join(format!("parcai_resolve_{}", uuid::Uuid::now_v7()));
     fs::create_dir_all(&temp_dir).unwrap();
     let db_path = temp_dir.join("step_log.db");
@@ -1183,6 +1182,18 @@ fn resolve_closes_only_a_pending_step() {
     .unwrap();
 
     assert_eq!(log.pending_step_ids(filament_id).unwrap(), vec![1, 2]);
+    let still_running = log
+        .resolve_step(
+            filament_id,
+            StepId::new(1).unwrap(),
+            OperatorResolution::Failed,
+        )
+        .unwrap_err();
+    assert!(
+        still_running.to_string().contains("PENDING"),
+        "{still_running}"
+    );
+    assert_eq!(log.mark_pending_unknown(filament_id).unwrap(), vec![1, 2]);
 
     log.resolve_step(
         filament_id,

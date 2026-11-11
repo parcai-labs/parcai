@@ -238,7 +238,7 @@ fn classify(rows: Vec<crate::db::UnwindRow>, pivots: &PivotPass) -> Vec<Walk> {
     let mut actions = Vec::new();
     let mut undid = false;
     for row in rows {
-        if row.status == "PENDING" {
+        if row.status == "PENDING" || row.status == "UNKNOWN" {
             actions.push(Walk::Halt(row));
             break;
         }
@@ -294,6 +294,9 @@ fn preview_message(
 
     if undone.is_empty() && skipped.is_empty() {
         if let Some((step, _, "PENDING")) = halted {
+            return format!("Step {step} is still in flight.");
+        }
+        if let Some((step, _, "UNKNOWN")) = halted {
             return format!("Step {step} may or may not have landed. Check it by hand.");
         }
         if let Some((step, operation, _)) = halted {
@@ -315,6 +318,8 @@ fn preview_message(
     }
     if let Some((step, operation, status)) = halted {
         if status == "PENDING" {
+            line.push_str(&format!(" Step {step} is still in flight."));
+        } else if status == "UNKNOWN" {
             line.push_str(&format!(
                 " Step {step} may or may not have landed. Check it by hand."
             ));
