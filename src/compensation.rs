@@ -44,6 +44,9 @@ pub enum CompensationEntry {
     Discarded(PendingCompensation),
     /// The call ran and has no inverse. Unwind stops here unless told to pass it.
     Irreversible(IrreversibleCompensation),
+    /// A Pivot row written before the call, then discarded because the call
+    /// did not land. It does not stop an unwind.
+    Retracted(IrreversibleCompensation),
 }
 
 impl CompensationEntry {
@@ -51,7 +54,7 @@ impl CompensationEntry {
         match self {
             Self::Pending(p) | Self::Discarded(p) => &p.action_token,
             Self::Resolved(h) => &h.handle_id,
-            Self::Irreversible(mark) => &mark.action_token,
+            Self::Irreversible(mark) | Self::Retracted(mark) => &mark.action_token,
         }
     }
 }
@@ -75,6 +78,10 @@ pub trait CompensationLog {
         &mut self,
         mark: &IrreversibleCompensation,
     ) -> Result<(), CompensationError>;
+
+    /// The call did not land. Drop the Pivot mark so an unwind does not stop
+    /// on it. The row stays, marked retracted or discarded.
+    fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError>;
 }
 
 /// In-memory compensation stack, oldest entry first.
@@ -156,6 +163,25 @@ impl CompensationLog for CompensationStack {
             self.entries[index] = CompensationEntry::Discarded(pending.clone());
         }
         Ok(())
+    }
+
+    fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError> {
+        let index = self
+            .position(action_token)
+            .ok_or_else(|| CompensationError::Unknown {
+                action_token: action_token.to_string(),
+            })?;
+        match &self.entries[index] {
+            CompensationEntry::Irreversible(mark) => {
+                let mark = mark.clone();
+                self.entries[index] = CompensationEntry::Retracted(mark);
+                Ok(())
+            }
+            CompensationEntry::Retracted(_) => Ok(()),
+            _ => Err(CompensationError::NotPending {
+                action_token: action_token.to_string(),
+            }),
+        }
     }
 
     fn record_irreversible(

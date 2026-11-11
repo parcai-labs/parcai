@@ -101,6 +101,7 @@ pub fn encode_report(report: &UnwindReport) -> String {
         "undone": report.undone.iter().map(|handle| handle.inverse_operation.clone()).collect::<Vec<_>>(),
         "halted_at": report.halted_at,
         "aborted": report.aborted,
+        "notice": report.notice,
     })
     .to_string()
 }

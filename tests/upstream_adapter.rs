@@ -186,6 +186,230 @@ fn an_unknown_upstream_tool_is_a_pivot_and_still_runs() {
 }
 
 #[test]
+fn a_provider_rejection_is_not_probed_and_discards_the_undo() {
+    // Owner 2026-11-09: a recognized provider error (InvalidParameterValue,
+    // ThrottlingException) means the write did not land. Setup: Route 53
+    // CREATE whose tool result is isError with InvalidParameterValue, and a
+    // second reply if dispatch probes or retries. Success: one tools/call,
+    // Rejected, undo discarded.
+    let create = dns_create();
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![
+            Ok(is_error("InvalidParameterValue: bad name")),
+            Ok(json!({"content": [], "isError": false})),
+        ]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("mcp.example", "call_aws", "aws:route53:Z1", create),
+        "tok-reject",
+        None,
+    )
+    .unwrap();
+    assert_eq!(upstream.calls.lock().unwrap().len(), 1);
+    assert!(
+        matches!(dispatched.output, Err(AdapterError::Rejected { .. })),
+        "{:?}",
+        dispatched.output
+    );
+    assert!(
+        matches!(
+            dispatched.compensation,
+            parcai::dispatch::CompensationStatus::Discarded(_)
+        ),
+        "{:?}",
+        dispatched.compensation
+    );
+
+    let throttled = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(is_error("ThrottlingException: rate exceeded"))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &throttled);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("mcp.example", "call_aws", "aws:route53:Z1", dns_create()),
+        "tok-throttle",
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(dispatched.output, Err(AdapterError::Rejected { .. })),
+        "{:?}",
+        dispatched.output
+    );
+    assert_eq!(throttled.calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn a_rejected_pivot_is_not_left_as_a_halt() {
+    // A Pivot row is written before the call so a landed effect is not
+    // forgotten. If the provider then rejects the call, that row must not
+    // stop a later unwind. Setup: a tool with no inverse, whose result is
+    // InvalidParameterValue, recorded in a real step log. Success: the
+    // compensation is DISCARDED and the unwind list is empty.
+    let temp = std::env::temp_dir().join(format!("parcai_pivot_{}", uuid_now()));
+    std::fs::create_dir_all(&temp).unwrap();
+    let mut log = parcai::ParcaiDb::open(temp.join("steps.db")).unwrap();
+    let filament_id = parcai::FilamentId::new();
+    log.ensure_filament(filament_id, "slack", None, None)
+        .unwrap();
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(is_error("InvalidParameterValue: nope"))]),
+    };
+    let adapter = UpstreamAdapter::new("slack", &upstream);
+    let args = parcai::canonical_json(r#"{"channel":"C1"}"#).unwrap();
+    let target = parcai::ActionTarget {
+        adapter_id: "slack",
+        operation: "slack_post_message",
+        args: &args,
+        resource_urn: "slack:C1",
+    };
+    let token = "tok-pivot";
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "slack",
+            "slack_post_message",
+            "slack:C1",
+            json!({"channel":"C1"}),
+        ),
+        token,
+        Some((
+            parcai::StepInsert {
+                filament_id,
+                step_id: parcai::StepId::new(1).unwrap(),
+                credential_id: "slack",
+                target: &target,
+                idempotency_token: token,
+                action_hash: "hash-pivot",
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            parcai::PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap();
+    assert!(matches!(
+        dispatched.output,
+        Err(AdapterError::Rejected { .. })
+    ));
+    assert!(log.unwind_rows(filament_id, None).unwrap().is_empty());
+    std::fs::remove_dir_all(temp).unwrap();
+}
+
+fn uuid_now() -> String {
+    // Unique temp directory. Not a filament id.
+    format!("{:?}", std::time::SystemTime::now())
+}
+
+#[test]
+fn an_expired_provider_key_names_the_credential() {
+    // Owner 2026-11-09: an explicit expired key inside the tool result fails
+    // the call and names the credential. HTTP 401 from the MCP server is a
+    // different outcome (the request never reached the provider). Setup:
+    // Route 53 CREATE with ExpiredToken. Success: CredentialExpired names
+    // mcp.example, one call, undo discarded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(is_error(
+            "ExpiredToken: The security token included in the request is expired",
+        ))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("mcp.example", "call_aws", "aws:route53:Z1", dns_create()),
+        "tok-expired",
+        None,
+    )
+    .unwrap();
+    let Err(AdapterError::CredentialExpired { credential_id, .. }) = dispatched.output else {
+        panic!("{:?}", dispatched.output);
+    };
+    assert_eq!(credential_id, "mcp.example");
+    assert_eq!(upstream.calls.lock().unwrap().len(), 1);
+    assert!(matches!(
+        dispatched.compensation,
+        parcai::dispatch::CompensationStatus::Discarded(_)
+    ));
+}
+
+#[test]
+fn an_mcp_server_401_does_not_probe() {
+    // Owner 2026-11-09: HTTP 401, 403, or 429 from the MCP server itself means
+    // the request never reached the provider. Setup: the client returns that
+    // failure, with a second reply waiting. Success: NotApplied, one call,
+    // undo discarded. A 500 and a connection reset stay unknown failures.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![
+            Err(parcai::failure_from_upstream_transport(
+                "downstream https://mcp.example/mcp: HTTP 401",
+            )),
+            Ok(json!({"content": [], "isError": false})),
+        ]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("mcp.example", "call_aws", "aws:route53:Z1", dns_create()),
+        "tok-401",
+        None,
+    )
+    .unwrap();
+    assert!(
+        matches!(dispatched.output, Err(AdapterError::NotApplied { .. })),
+        "{:?}",
+        dispatched.output
+    );
+    assert_eq!(upstream.calls.lock().unwrap().len(), 1);
+    assert!(matches!(
+        dispatched.compensation,
+        parcai::dispatch::CompensationStatus::Discarded(_)
+    ));
+    for code in [401, 403, 429] {
+        let error = parcai::failure_from_upstream_transport(&format!(
+            "downstream https://mcp.example/mcp: HTTP {code}"
+        ));
+        assert!(
+            matches!(error, AdapterError::NotApplied { .. }),
+            "{code}: {error:?}"
+        );
+    }
+    let server_down =
+        parcai::failure_from_upstream_transport("downstream https://mcp.example/mcp: HTTP 503");
+    assert!(matches!(server_down, AdapterError::Execution { .. }));
+    let reset = parcai::failure_from_upstream_transport(
+        "downstream https://mcp.example/mcp: connection reset",
+    );
+    assert!(matches!(reset, AdapterError::Execution { .. }));
+}
+
+fn dns_create() -> Value {
+    json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{\"Changes\":[{\"Action\":\"CREATE\",\"ResourceRecordSet\":{\"Name\":\"app.example.com.\",\"Type\":\"A\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"192.0.2.1\"}]}}]}'"})
+}
+
+fn is_error(text: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "isError": true
+    })
+}
+
+#[test]
 fn inject_stamps_the_token_before_execute_sees_the_envelope() {
     // Guard: inject runs before execute on a VerifiedEnvelope. Success: after
     // inject, a RunInstances payload carries --client-token; stamp fails for

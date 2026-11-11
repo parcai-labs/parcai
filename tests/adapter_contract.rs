@@ -572,6 +572,12 @@ impl CompensationLog for UnavailableLog {
             action_token: mark.action_token.clone(),
         })
     }
+
+    fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError> {
+        Err(CompensationError::Unknown {
+            action_token: action_token.into(),
+        })
+    }
 }
 
 impl StepSink for UnavailableLog {}

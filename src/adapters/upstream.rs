@@ -176,17 +176,80 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<'_, C> {
     }
 }
 
+/// Map a transport failure from the upstream MCP server.
+///
+/// HTTP 4xx, including 401, 403, and 429, means the MCP server itself refused
+/// the call. HTTP 5xx, timeouts, and connection resets are unknown: the call
+/// may have reached the provider.
+pub fn failure_from_upstream_transport(detail: &str) -> AdapterError {
+    if let Some(code) = http_status_code(detail) {
+        if (400..500).contains(&code) {
+            return AdapterError::NotApplied {
+                adapter_id: "upstream".into(),
+                detail: detail.into(),
+            };
+        }
+    }
+    AdapterError::Execution {
+        adapter_id: "upstream".into(),
+        detail: detail.into(),
+    }
+}
+
+fn http_status_code(detail: &str) -> Option<u16> {
+    let marker = "HTTP ";
+    let start = detail.rfind(marker)? + marker.len();
+    detail[start..]
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()
+}
+
+/// A recognized provider failure inside a tool result. Anything else stays
+/// an unknown execution error so dispatch can probe.
+fn classify_provider_error(adapter_id: &str, detail: &str) -> AdapterError {
+    const CREDENTIAL: &[&str] = &[
+        "ExpiredToken",
+        "InvalidClientTokenId",
+        "AuthFailure",
+        "InvalidApiKey",
+        "api_key_expired",
+    ];
+    const REJECTED: &[&str] = &[
+        "InvalidParameterValue",
+        "ThrottlingException",
+        "RequestLimitExceeded",
+        "TooManyRequestsException",
+        "card_declined",
+    ];
+    if CREDENTIAL.iter().any(|needle| detail.contains(needle)) {
+        AdapterError::CredentialExpired {
+            adapter_id: adapter_id.into(),
+            credential_id: adapter_id.into(),
+            detail: format!("credential {adapter_id} expired: {detail}"),
+        }
+    } else if REJECTED.iter().any(|needle| detail.contains(needle)) {
+        AdapterError::Rejected {
+            adapter_id: adapter_id.into(),
+            detail: detail.into(),
+        }
+    } else {
+        AdapterError::Execution {
+            adapter_id: adapter_id.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
 /// Pull the provider JSON out of an MCP tool result.
 fn provider_body(adapter_id: &str, result: &Value) -> Result<Value, AdapterError> {
     if result.get("isError").and_then(Value::as_bool) == Some(true) {
-        return Err(AdapterError::Execution {
-            adapter_id: adapter_id.into(),
-            detail: result
-                .pointer("/content/0/text")
-                .and_then(Value::as_str)
-                .unwrap_or("upstream tool returned isError")
-                .into(),
-        });
+        let detail = result
+            .pointer("/content/0/text")
+            .and_then(Value::as_str)
+            .unwrap_or("upstream tool returned isError");
+        return Err(classify_provider_error(adapter_id, detail));
     }
     if let Some(structured) = result.get("structuredContent") {
         return Ok(structured.clone());

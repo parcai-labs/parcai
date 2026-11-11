@@ -40,7 +40,7 @@ pub enum CompensationStatus {
 /// What to do with the undo for this call.
 enum UndoSlot {
     Pending(PendingCompensation),
-    Irreversible,
+    Irreversible { action_token: String },
 }
 
 /// An envelope that reached [`ResourceAdapter::execute`], with its outcome.
@@ -160,6 +160,17 @@ where
                 finish_recorded_step(log, step, &output)?;
                 return Ok((output, compensation));
             }
+            Err(
+                error @ (AdapterError::NotApplied { .. }
+                | AdapterError::Rejected { .. }
+                | AdapterError::CredentialExpired { .. }),
+            ) => {
+                // The write did not land. Do not probe, and do not keep an undo.
+                let compensation = discard_pending(log, undo.take());
+                let output = Err(error);
+                finish_recorded_step(log, step, &output)?;
+                return Ok((output, compensation));
+            }
             Err(error @ AdapterError::Execution { .. }) => {
                 let probe = adapter.verification_probe(verified.envelope());
                 note_probe(log, step, &probe)?;
@@ -222,7 +233,9 @@ where
             .map_err(|e| AdapterError::CompensationNotRecorded {
                 detail: format!("{e:?}"),
             })?;
-            return Ok(UndoSlot::Irreversible);
+            return Ok(UndoSlot::Irreversible {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+            });
         }
         Err(error) => return Err(error),
     };
@@ -250,7 +263,7 @@ where
 {
     match undo {
         None => CompensationStatus::NotRequired,
-        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
+        Some(UndoSlot::Irreversible { .. }) => CompensationStatus::Irreversible,
         Some(UndoSlot::Pending(pending)) => {
             match resolve_compensation(adapter, log, &pending, response) {
                 Ok(handle) => CompensationStatus::Resolved(handle),
@@ -266,7 +279,10 @@ where
 {
     match undo {
         None => CompensationStatus::NotRequired,
-        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
+        Some(UndoSlot::Irreversible { action_token }) => {
+            let _ = log.retract_irreversible(&action_token);
+            CompensationStatus::NotRequired
+        }
         Some(UndoSlot::Pending(pending)) => {
             let _ = log.discard(&pending.action_token);
             CompensationStatus::Discarded(pending)
@@ -277,7 +293,7 @@ where
 fn leave_pending(undo: Option<UndoSlot>) -> CompensationStatus {
     match undo {
         Some(UndoSlot::Pending(pending)) => CompensationStatus::Pending(pending),
-        Some(UndoSlot::Irreversible) => CompensationStatus::Irreversible,
+        Some(UndoSlot::Irreversible { .. }) => CompensationStatus::Irreversible,
         None => CompensationStatus::NotRequired,
     }
 }

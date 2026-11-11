@@ -6,8 +6,8 @@ use parcai::unwind::spawn_unwind;
 use parcai::{
     canonical_json, dispatch, unwind_filament, AbortOutcome, ActionTarget, AdapterError,
     CompensationHandle, DispatchEnvelope, FilamentId, ParcaiDb, PendingCompensation, PivotPass,
-    PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, UnwindRequest,
-    VerifiedEnvelope,
+    PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, StepStatus,
+    UnwindRequest, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -15,6 +15,18 @@ struct WorldAdapter {
     ec2: RefCell<Vec<String>>,
     dns: RefCell<Vec<String>>,
     undos: RefCell<Vec<String>>,
+    probe: RefCell<parcai::ProbeOutcome>,
+}
+
+impl WorldAdapter {
+    fn new() -> Self {
+        Self {
+            ec2: RefCell::new(Vec::new()),
+            dns: RefCell::new(Vec::new()),
+            undos: RefCell::new(Vec::new()),
+            probe: RefCell::new(parcai::ProbeOutcome::Absent),
+        }
+    }
 }
 
 impl ResourceAdapter for WorldAdapter {
@@ -67,7 +79,7 @@ impl ResourceAdapter for WorldAdapter {
     }
 
     fn verification_probe(&self, envelope: &parcai::DispatchEnvelope) -> ProbeResult {
-        ProbeResult::new(ProbeOutcome::Absent, envelope.resource_ref.clone())
+        ProbeResult::new(*self.probe.borrow(), envelope.resource_ref.clone())
     }
 
     fn register_compensation(
@@ -162,11 +174,7 @@ fn unwind_before_the_first_step_undoes_dns_then_the_instance() {
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
-    let adapter = WorldAdapter {
-        ec2: RefCell::new(Vec::new()),
-        dns: RefCell::new(Vec::new()),
-        undos: RefCell::new(Vec::new()),
-    };
+    let adapter = WorldAdapter::new();
     commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
     commit(&mut log, &adapter, filament_id, 2, "create_dns_record");
 
@@ -199,11 +207,7 @@ fn irreversible_call_leaves_a_row_the_rewind_can_see() {
     let filament_id = FilamentId::new();
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
-    let adapter = WorldAdapter {
-        ec2: RefCell::new(Vec::new()),
-        dns: RefCell::new(Vec::new()),
-        undos: RefCell::new(Vec::new()),
-    };
+    let adapter = WorldAdapter::new();
     commit(&mut log, &adapter, filament_id, 1, "send_email");
 
     let status: String = rusqlite::Connection::open(parcai::db::filament_file(&db, filament_id))
@@ -223,11 +227,7 @@ fn open_log(label: &str) -> (std::path::PathBuf, ParcaiDb, FilamentId, WorldAdap
     std::fs::create_dir_all(&dir).unwrap();
     let log = ParcaiDb::open(dir.join("steps.db")).unwrap();
     let filament_id = FilamentId::new();
-    let adapter = WorldAdapter {
-        ec2: RefCell::new(Vec::new()),
-        dns: RefCell::new(Vec::new()),
-        undos: RefCell::new(Vec::new()),
-    };
+    let adapter = WorldAdapter::new();
     (dir, log, filament_id, adapter)
 }
 
@@ -241,10 +241,9 @@ fn inverses(report: &parcai::UnwindReport) -> Vec<&str> {
 
 #[test]
 fn unwind_refuses_to_walk_past_a_pending_step() {
-    // A PENDING step may or may not have landed. Setup: a committed instance,
-    // then a step left PENDING, then a committed DNS record. Success: the walk
-    // undoes the DNS record, stops at the PENDING step, and leaves the instance.
-    // The plan names that step and tells the operator to check it by hand.
+    // A PENDING step is still in flight. Setup: a committed instance, then a
+    // step left PENDING, then a committed DNS record. Success: the unwind
+    // fails before any inverse, names sever --now, and leaves both resources.
     let (dir, mut log, filament_id, adapter) = open_log("pending-halt");
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
@@ -272,28 +271,26 @@ fn unwind_refuses_to_walk_past_a_pending_step() {
     .unwrap();
     commit(&mut log, &adapter, filament_id, 3, "create_dns_record");
 
-    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap();
-    assert!(
-        plan.message.contains("Step 2 is still in flight."),
-        "{}",
-        plan.message
-    );
+    let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::Halt).unwrap_err();
+    assert!(plan.contains("Step 2 is PENDING (in flight)."), "{plan}");
+    assert!(plan.contains("parcai sever"), "{plan}");
+    assert!(plan.contains("--now"), "{plan}");
 
-    let report =
-        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
-
-    assert_eq!(inverses(&report), vec!["delete_dns_record"]);
-    assert_eq!(report.halted_at, Some(2));
+    let error =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap_err();
+    let error = format!("{error:?}");
+    assert!(error.contains("Step 2 is PENDING (in flight)."), "{error}");
     assert_eq!(adapter.ec2.borrow().len(), 1);
-    assert!(adapter.dns.borrow().is_empty());
+    assert_eq!(adapter.dns.borrow().len(), 1);
+    assert!(!log.is_unwinding(filament_id).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn unwind_stops_at_an_unknown_step_even_with_force() {
-    // Owner 2026-11-10: --force passes Pivots and does not pass an UNKNOWN
-    // step. Setup: a committed instance, then a step marked UNKNOWN. Success:
-    // force-all undoes nothing, names the step, and leaves the instance.
+    // An UNKNOWN step is probed. This probe cannot tell. Setup: a committed
+    // instance, then a step marked UNKNOWN, probe indeterminate. Success:
+    // force-all undoes nothing, and the report points at parcai resolve.
     let (dir, mut log, filament_id, adapter) = open_log("unknown-halt");
     log.ensure_filament(filament_id, "demo", None, None)
         .unwrap();
@@ -320,14 +317,10 @@ fn unwind_stops_at_an_unknown_step_even_with_force() {
     )
     .unwrap();
     assert_eq!(log.mark_pending_unknown(filament_id).unwrap(), vec![2]);
+    *adapter.probe.borrow_mut() = parcai::ProbeOutcome::Indeterminate;
 
     let plan = parcai::plan_unwind(&log, filament_id, None, PivotPass::ForceAll).unwrap();
-    assert!(
-        plan.message
-            .contains("Step 2 may or may not have landed. Check it by hand."),
-        "{}",
-        plan.message
-    );
+    assert!(plan.message.contains("parcai resolve"), "{}", plan.message);
     let report = unwind_filament(
         &adapter,
         &mut log,
@@ -340,8 +333,129 @@ fn unwind_stops_at_an_unknown_step_even_with_force() {
     .unwrap();
     assert!(inverses(&report).is_empty());
     assert_eq!(report.halted_at, Some(2));
+    assert!(
+        report
+            .notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("parcai resolve"),
+        "{:?}",
+        report.notice
+    );
     assert_eq!(adapter.ec2.borrow().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unwind_probe_absent_fails_the_unknown_step_and_continues() {
+    // An UNKNOWN step whose probe says the call is not there is a failure.
+    // Setup: a committed instance, then an UNKNOWN email, probe absent.
+    // Success: the email step is FAILED, and the instance is undone.
+    let (dir, mut log, filament_id, adapter) = open_log("unknown-absent");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    leave_unknown(&mut log, filament_id, 2, "send_email");
+    *adapter.probe.borrow_mut() = ProbeOutcome::Absent;
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+    assert_eq!(inverses(&report), vec!["terminate_instances"]);
+    assert!(adapter.ec2.borrow().is_empty());
+    assert_eq!(step_status(&log, filament_id, 2), StepStatus::Failed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unwind_probe_applied_commits_a_pivot_and_stops() {
+    // An UNKNOWN Pivot that the probe finds applied is committed and stops
+    // the walk. Setup: a committed instance, then an UNKNOWN email, probe
+    // applied. Success: the email is COMMITTED, its compensation is
+    // IRREVERSIBLE, and the instance stays.
+    let (dir, mut log, filament_id, adapter) = open_log("unknown-applied");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    leave_unknown(&mut log, filament_id, 2, "send_email");
+    *adapter.probe.borrow_mut() = ProbeOutcome::Applied;
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+    assert!(inverses(&report).is_empty());
+    assert_eq!(report.halted_at, Some(2));
+    assert_eq!(adapter.ec2.borrow().len(), 1);
+    assert_eq!(step_status(&log, filament_id, 2), StepStatus::Committed);
+    let status: String = rusqlite::Connection::open(parcai::db::filament_file(
+        &dir.join("steps.db"),
+        filament_id,
+    ))
+    .unwrap()
+    .query_row(
+        "SELECT status FROM compensations WHERE action_token = 'step-2'",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap();
+    assert_eq!(status, "IRREVERSIBLE");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn unwind_probe_applied_undoes_an_invertible_unknown_step() {
+    // An UNKNOWN invertible step that the probe finds applied is committed
+    // and undone, then the walk continues. Setup: a committed instance, then
+    // an UNKNOWN DNS record, probe applied. Success: the DNS inverse runs,
+    // then the instance is terminated.
+    let (dir, mut log, filament_id, adapter) = open_log("unknown-undo");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    leave_unknown(&mut log, filament_id, 2, "create_dns_record");
+    *adapter.probe.borrow_mut() = ProbeOutcome::Applied;
+
+    let report =
+        unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None)).unwrap();
+    assert_eq!(
+        inverses(&report),
+        vec!["delete_dns_record", "terminate_instances"]
+    );
+    assert!(adapter.ec2.borrow().is_empty());
+    assert_eq!(step_status(&log, filament_id, 2), StepStatus::Committed);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn leave_unknown(log: &mut ParcaiDb, filament_id: FilamentId, step: u64, operation: &str) {
+    let args = canonical_json("{}").unwrap();
+    let urn = format!("demo:{operation}");
+    let target = ActionTarget {
+        adapter_id: "demo",
+        operation,
+        args: &args,
+        resource_urn: &urn,
+    };
+    let token = format!("step-{step}");
+    log.record_pending_step(
+        StepInsert {
+            filament_id,
+            step_id: StepId::new(step).unwrap(),
+            credential_id: "demo",
+            target: &target,
+            idempotency_token: &token,
+            action_hash: &format!("hash-{step}"),
+            policy_reason: None,
+            duplicate_of: None,
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    assert_eq!(log.mark_pending_unknown(filament_id).unwrap(), vec![step]);
+}
+
+fn step_status(log: &ParcaiDb, filament_id: FilamentId, step: u64) -> StepStatus {
+    log.get_step(filament_id, StepId::new(step).unwrap())
+        .unwrap()
+        .unwrap()
+        .status
 }
 
 #[test]

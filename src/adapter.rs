@@ -64,6 +64,26 @@ pub enum AdapterError {
         adapter_id: String,
         detail: String,
     },
+    /// The MCP server rejected the call before it reached the provider.
+    /// HTTP 401, 403, or 429, a JSON-RPC error, or a protocol violation.
+    /// Do not probe. The write did not land.
+    NotApplied {
+        adapter_id: String,
+        detail: String,
+    },
+    /// The provider refused the call. Examples: InvalidParameterValue,
+    /// ThrottlingException, a card decline. Do not probe. Nothing landed.
+    Rejected {
+        adapter_id: String,
+        detail: String,
+    },
+    /// The provider says this credential is expired or revoked. `credential_id`
+    /// is the non-secret name (host or command), never the key itself.
+    CredentialExpired {
+        adapter_id: String,
+        credential_id: String,
+        detail: String,
+    },
     /// A real undo could not be recorded, so the call was not dispatched.
     /// An operation with no inverse is [`AdapterError::Irreversible`] and is
     /// still dispatched.

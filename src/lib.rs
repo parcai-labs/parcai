@@ -5,6 +5,7 @@
 
 pub mod adapter;
 pub mod adapters;
+pub use adapters::upstream::failure_from_upstream_transport;
 pub mod cli;
 pub mod compensation;
 pub mod control;

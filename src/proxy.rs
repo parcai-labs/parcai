@@ -1009,17 +1009,14 @@ impl UpstreamClient for IndexedClient {
                 None => Err("parcai is stopping".into()),
             }
         }
-        .map_err(|detail| AdapterError::Execution {
-            adapter_id: "upstream".into(),
-            detail,
-        })?;
+        .map_err(|detail| crate::failure_from_upstream_transport(&detail))?;
         let reply: Value =
-            serde_json::from_str(&reply).map_err(|error| AdapterError::Execution {
+            serde_json::from_str(&reply).map_err(|error| AdapterError::NotApplied {
                 adapter_id: "upstream".into(),
                 detail: error.to_string(),
             })?;
         if let Some(error) = reply.get("error") {
-            return Err(AdapterError::Execution {
+            return Err(AdapterError::NotApplied {
                 adapter_id: "upstream".into(),
                 detail: error.to_string(),
             });

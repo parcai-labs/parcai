@@ -1541,6 +1541,41 @@ impl ParcaiDb {
         self.index_status(filament_id, step_id, "UNKNOWN")
     }
 
+    /// Close an UNKNOWN step after a probe. Does not touch the compensation
+    /// row: the caller records the undo, the Pivot, or the discard.
+    pub fn close_unknown(
+        &self,
+        filament_id: FilamentId,
+        step_id: StepId,
+        outcome: OperatorResolution,
+        output: &Value,
+    ) -> Result<(), DbError> {
+        let status = match outcome {
+            OperatorResolution::Committed => "COMMITTED",
+            OperatorResolution::Failed => "FAILED",
+        };
+        let now = now_secs();
+        let json_str = serde_json::to_string(output)?;
+        let count = self.file(filament_id)?.execute(
+            "UPDATE steps SET status = ?1, output_json = ?2, resolved_at = ?3
+             WHERE filament_id = ?4 AND step_id = ?5 AND status = 'UNKNOWN'",
+            params![
+                status,
+                json_str,
+                now,
+                filament_id.to_string(),
+                step_id.get()
+            ],
+        )?;
+        if count == 0 {
+            return Err(DbError::StepNotFound {
+                filament_id,
+                step_id,
+            });
+        }
+        self.index_status(filament_id, step_id, status)
+    }
+
     /// Operator conclusion for one Unknown step. Only an UNKNOWN step moves,
     /// and only to COMMITTED or FAILED. A pending undo is discarded when the
     /// operator says the call did not land, and becomes undoable when they
@@ -2236,6 +2271,41 @@ fn discard_on(conn: &Connection, action_token: &str) -> Result<(), CompensationE
     }
 }
 
+fn retract_irreversible_on(conn: &Connection, action_token: &str) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let changed = conn
+        .execute(
+            "UPDATE compensations SET status = 'DISCARDED', resolved_at = ?1
+             WHERE action_token = ?2 AND status = 'IRREVERSIBLE'",
+            params![now, action_token],
+        )
+        .map_err(|error| CompensationError::Unknown {
+            action_token: format!("{error}"),
+        })?;
+    if changed > 0 {
+        return Ok(());
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1",
+            params![action_token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|error| CompensationError::Unknown {
+            action_token: format!("{error}"),
+        })?;
+    match status.as_deref() {
+        Some("DISCARDED") => Ok(()),
+        Some(_) => Err(CompensationError::NotPending {
+            action_token: action_token.to_string(),
+        }),
+        None => Err(CompensationError::Unknown {
+            action_token: action_token.to_string(),
+        }),
+    }
+}
+
 fn record_irreversible_on(
     conn: &Connection,
     mark: &crate::compensation::IrreversibleCompensation,
@@ -2303,6 +2373,12 @@ impl CompensationLog for ParcaiDb {
     ) -> Result<(), CompensationError> {
         self.on_token(&mark.action_token, |conn| {
             record_irreversible_on(conn, mark)
+        })
+    }
+
+    fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError> {
+        self.on_token(action_token, |conn| {
+            retract_irreversible_on(conn, action_token)
         })
     }
 }
