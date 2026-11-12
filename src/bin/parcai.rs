@@ -107,7 +107,6 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             println!();
-            // parcai spin latches headerless calls and records the sever itself.
             let exit = match ask_spin(&database, &format!("sever {filament_id}")) {
                 Ok(reply) => {
                     println!("{reply}");
@@ -117,7 +116,10 @@ fn main() -> ExitCode {
                         ExitCode::SUCCESS
                     }
                 }
-                Err(_) => print_reply(&database, &ControlCommand::Sever { filament_id }),
+                Err(_) => {
+                    eprintln!("parcai spin is not running, so no tool calls are passing through Parcai. Start it with `parcai spin` if you need to sever.");
+                    return ExitCode::from(1);
+                }
             };
             if now {
                 print_unknown_steps(&database, filament_id);

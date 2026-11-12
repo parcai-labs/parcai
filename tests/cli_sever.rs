@@ -67,3 +67,31 @@ fn sever_succeeds_when_only_parcai_spin_is_running() {
     assert_eq!(spin.join().unwrap(), format!("sever {filament_id}"));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn sever_without_parcai_spin_says_spin_is_not_running() {
+    // Owner 2026-11-11: sever requires parcai spin. With spin off, no tool
+    // call passes through Parcai, so there is nothing to sever and nothing is
+    // written. Setup: PARCAI_DB in an empty directory, no spin socket, and the
+    // operator types `y`. Success: exit 1, and stderr says spin is not running
+    // and how to start it.
+    let dir = temp_dir();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["sever", &FilamentId::new().to_string()])
+        .env("PARCAI_DB", dir.join("parcai.db"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("parcai spin is not running, so no tool calls are passing through Parcai. Start it with `parcai spin` if you need to sever."),
+        "{stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
