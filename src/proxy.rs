@@ -974,6 +974,24 @@ impl Gateway {
         self.router.lock().expect("router").sever(filament_id)
     }
 
+    /// Write the sever into the step log so later calls on `filament_id` are
+    /// refused. `Ok(false)` when no step log is configured.
+    pub fn record_sever(&self, filament_id: FilamentId) -> Result<bool, String> {
+        let Some(database) = self.database.as_deref() else {
+            return Ok(false);
+        };
+        let log = ParcaiDb::open(database).map_err(|error| error.to_string())?;
+        if !log
+            .filament_exists(filament_id)
+            .map_err(|error| error.to_string())?
+        {
+            return Err("filament_id is not in this step log".into());
+        }
+        log.record_sever(filament_id)
+            .map_err(|error| error.to_string())?;
+        Ok(true)
+    }
+
     /// Close the downstream adapters. Waits for each to exit.
     pub fn close(&self) {
         drop(self.forward.lock().expect("forward").take());
@@ -1100,7 +1118,12 @@ pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String 
                 if latched {
                     eprintln!("parcai: anonymous filament {filament_id} severed; headerless requests are refused until restart");
                 }
-                json!({"ok": true, "anonymous_ingress_severed": latched}).to_string()
+                match gateway.record_sever(filament_id) {
+                    Ok(severed) => json!({"ok": true, "severed": severed, "anonymous_ingress_severed": latched}),
+                    Err(_) if latched => json!({"ok": true, "severed": false, "anonymous_ingress_severed": true}),
+                    Err(error) => json!({"ok": false, "error": error}),
+                }
+                .to_string()
             }
             Err(_) => json!({"ok": false, "error": "filament_id is not a runtime id"}).to_string(),
         },

@@ -4,16 +4,21 @@
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use parcai::db::{ParcaiDb, StepStatus};
-use parcai::proxy::{Gateway, Proxy};
+use parcai::proxy::{spin_control, Gateway, Proxy};
 use serde_json::{json, Value};
 
 fn temp_db() -> PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    std::env::temp_dir().join(format!("parcai-gateway-dispatch-{nanos}.db"))
+    let n = NEXT.fetch_add(1, Ordering::SeqCst);
+    std::env::temp_dir().join(format!("parcai-gateway-dispatch-{nanos}-{n}.db"))
 }
 
 #[test]
@@ -181,5 +186,94 @@ fn a_read_is_an_observation_linked_to_the_step_before_it() {
     assert_eq!(observations[0].result_sha256.len(), 64);
     assert!(observations[0].result_bytes > 0);
     assert!(!format!("{observations:?}").contains("Reservations"));
+    let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn sever_on_the_spin_socket_refuses_later_calls_on_a_named_filament() {
+    // Owner 2026-11-02 / 2026-11-11: sever refuses later tool calls and undoes
+    // nothing, and it must work with only parcai spin running (mcp-server is
+    // being retired). Setup: one write on the filament named by the
+    // X-Parcai-Filament header, then `sever <filament_id>` on spin's control
+    // socket, then a second write on the same header. Success: the sever
+    // reply is ok and severed; the step log says severed; the second call is
+    // refused and never reaches the upstream; the first step stays COMMITTED.
+    // A sever for a filament that is not in the step log is refused.
+    let db_path = temp_db();
+    let _ = std::fs::remove_file(&db_path);
+    let mut proxy = Proxy::new();
+    proxy.learn(
+        0,
+        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+    );
+    proxy.set_credential(0, "mcp.example.com");
+    let forwarded = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&forwarded);
+    let gateway = Gateway::new(
+        proxy,
+        Duration::from_secs(60),
+        Box::new(move |_downstream, message| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_str(message).unwrap();
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "content": [{"type": "text", "text": "{\"Instances\":[{\"InstanceId\":\"i-9\"}]}"}],
+                    "isError": false
+                }
+            })
+            .to_string())
+        }),
+    )
+    .with_database(&db_path);
+    let call = |id: i64| {
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": "call_aws",
+                "arguments": {"cli_command": "aws ec2 run-instances --image-id ami-1 --instance-type t3.micro --count 1"}
+            }
+        })
+        .to_string()
+    };
+    gateway.handle(&call(1), Some("demo-run")).unwrap();
+    let filament_id = ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .filament_for_label("header:demo-run")
+        .unwrap()
+        .expect("filament for header label");
+
+    let stop = AtomicBool::new(false);
+    let reply: Value = serde_json::from_str(&spin_control(
+        &format!("sever {filament_id}"),
+        &gateway,
+        &stop,
+    ))
+    .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["severed"], true, "{reply}");
+    assert!(ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .is_severed(filament_id)
+        .unwrap());
+
+    let refused: Value =
+        serde_json::from_str(&gateway.handle(&call(2), Some("demo-run")).unwrap()).unwrap();
+    assert!(refused.get("error").is_some(), "{refused}");
+    assert_eq!(forwarded.load(Ordering::SeqCst), 1);
+    let steps = ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .dump_steps()
+        .unwrap();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].status, StepStatus::Committed);
+
+    let stranger = parcai::FilamentId::new();
+    let reply: Value =
+        serde_json::from_str(&spin_control(&format!("sever {stranger}"), &gateway, &stop)).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
     let _ = std::fs::remove_file(&db_path);
 }

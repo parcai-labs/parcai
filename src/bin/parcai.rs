@@ -107,11 +107,18 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             println!();
-            // Latch the proxy first so a headerless call cannot rotate past the sever.
-            if let Ok(reply) = ask_spin(&database, &format!("sever {filament_id}")) {
-                println!("{reply}");
-            }
-            let exit = print_reply(&database, &ControlCommand::Sever { filament_id });
+            // parcai spin latches headerless calls and records the sever itself.
+            let exit = match ask_spin(&database, &format!("sever {filament_id}")) {
+                Ok(reply) => {
+                    println!("{reply}");
+                    if reply.contains("\"ok\":false") {
+                        ExitCode::from(1)
+                    } else {
+                        ExitCode::SUCCESS
+                    }
+                }
+                Err(_) => print_reply(&database, &ControlCommand::Sever { filament_id }),
+            };
             if now {
                 print_unknown_steps(&database, filament_id);
             }
