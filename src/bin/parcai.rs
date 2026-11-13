@@ -8,7 +8,6 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
 
 use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome};
 use parcai::control::{ask, ControlCommand};
@@ -48,6 +47,7 @@ fn main() -> ExitCode {
         CliCommand::Help { .. } => unreachable!("help returns before PARCAI_DB is read"),
         CliCommand::Spin { port } => run_spin(&database, port),
         CliCommand::Stop => print_stop(&database),
+        CliCommand::Cast => cast(&database),
         CliCommand::Filaments => print_filaments(&database),
         CliCommand::Trace { filament_id } => print_trace(&database, &filament_id),
         CliCommand::Unwind {
@@ -251,16 +251,6 @@ fn run_spin(database: &std::path::Path, port: Option<u16>) -> ExitCode {
             Err(_) => 8080,
         },
     };
-    let idle = match env::var("PARCAI_IDLE_SECS") {
-        Ok(value) => match value.parse() {
-            Ok(seconds) => Duration::from_secs(seconds),
-            Err(_) => {
-                eprintln!("PARCAI_IDLE_SECS must be a number, got {value}");
-                return ExitCode::from(2);
-            }
-        },
-        Err(_) => Duration::from_secs(60),
-    };
     let stop = Arc::new(AtomicBool::new(false));
     let socket = spin_socket_path(database);
 
@@ -283,7 +273,7 @@ fn run_spin(database: &std::path::Path, port: Option<u16>) -> ExitCode {
         });
     });
 
-    let result = parcai::proxy::spin(port, idle, stop, socket.clone(), database);
+    let result = parcai::proxy::spin(port, stop, socket.clone(), database);
     let _ = std::fs::remove_file(&socket);
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -302,6 +292,34 @@ fn print_stop(database: &std::path::Path) -> ExitCode {
         }
         Err(error) => {
             eprintln!("{error}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn cast(database: &std::path::Path) -> ExitCode {
+    let reply = match ask_spin(database, "cast") {
+        Ok(reply) => reply,
+        Err(error) => {
+            eprintln!("{error}");
+            return ExitCode::from(1);
+        }
+    };
+    let reply: serde_json::Value = serde_json::from_str(&reply).unwrap_or_default();
+    match reply["filament_id"].as_str() {
+        Some(filament_id) if reply["ok"] == true => {
+            println!(
+                "New filament {filament_id}. Tool calls without X-Parcai-Filament now go to it."
+            );
+            ExitCode::SUCCESS
+        }
+        _ => {
+            eprintln!(
+                "{}",
+                reply["error"]
+                    .as_str()
+                    .unwrap_or("parcai spin refused cast")
+            );
             ExitCode::from(1)
         }
     }

@@ -4,10 +4,9 @@
 //! parcai, a known tool is forwarded to the server that owns it, and an
 //! unknown tool is refused without a forward.
 
-use std::time::{Duration, Instant};
-
 use parcai::hashing::FilamentId;
-use parcai::proxy::{conflict_reply, FilamentRouter, Proxy, Route, Scope};
+use parcai::proxy::{trace_id_from_meta, FilamentRouter, Proxy, Route, Scope};
+use serde_json::json;
 
 #[test]
 fn parcai_routes_a_tool_to_the_downstream_that_listed_it() {
@@ -62,103 +61,115 @@ fn parcai_routes_a_tool_to_the_downstream_that_listed_it() {
 }
 
 #[test]
-fn headerless_calls_share_one_anonymous_filament_until_initialize_or_idle() {
-    // Anonymous mode assumes one agent running calls one after another (owner
-    // 2026-11-06). Setup: headerless calls 10 s apart, then 61 s of quiet with
-    // a 60 s idle window, then an initialize. Success: the first two calls
-    // share a filament, the quiet gap and the initialize each start a new one,
-    // and a call still running is never moved to a new filament.
-    let start = Instant::now();
-    let mut router = FilamentRouter::new(Duration::from_secs(60));
-
-    let first = router.begin(None, start);
-    router.finish(&first, start);
-    let second = router.begin(None, start + Duration::from_secs(10));
-    router.finish(&second, start + Duration::from_secs(10));
-    assert_eq!(anonymous(&first), anonymous(&second));
-
-    let after_idle = router.begin(None, start + Duration::from_secs(71));
-    assert_ne!(anonymous(&after_idle), anonymous(&second));
-    // Slow call: still in flight 5 minutes later. Another headerless call
-    // stays on the same filament because the idle clock has not started.
-    let parallel = router.begin(None, start + Duration::from_secs(371));
-    assert_eq!(anonymous(&parallel), anonymous(&after_idle));
-    router.finish(&parallel, start + Duration::from_secs(372));
-    router.finish(&after_idle, start + Duration::from_secs(372));
-
-    router.initialize(None).expect("nothing in flight");
-    let rerun = router.begin(None, start + Duration::from_secs(381));
-    assert_ne!(anonymous(&rerun), anonymous(&after_idle));
+fn headerless_calls_stay_on_one_filament_however_long_the_gap() {
+    // Owner 2026-11-13: no timer starts a new header-less filament, because a
+    // slow model turn or a human pause would split one run and a later unwind
+    // would silently miss the older half. Setup: two header-less calls an
+    // hour apart. Success: both land on the same filament.
+    let mut router = FilamentRouter::new();
+    let first = router.begin(None);
+    let later = router.begin(None);
+    assert_eq!(anonymous(&later), anonymous(&first));
+    assert!(matches!(first, Scope::Anonymous { minted: true, .. }));
+    assert!(matches!(later, Scope::Anonymous { minted: false, .. }));
 }
 
 #[test]
-fn initialize_during_an_anonymous_call_is_a_conflict() {
-    // A second un-scoped agent shows up only as an initialize that arrives
-    // while the anonymous filament still has a call in flight. Setup: one
-    // headerless call left running, then an initialize. Success: the
-    // initialize gets JSON-RPC error -32000 with its own request id, and the
-    // running call keeps its filament.
-    let start = Instant::now();
-    let mut router = FilamentRouter::new(Duration::from_secs(60));
-    let running = router.begin(None, start);
-    assert!(router.initialize(None).is_err());
-    let body: serde_json::Value =
-        serde_json::from_str(&conflict_reply(&serde_json::json!(7))).unwrap();
-    assert_eq!(body["id"], 7);
-    assert_eq!(body["error"]["code"], -32000);
-    assert!(body["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("X-Parcai-Filament"));
-    router.finish(&running, start + Duration::from_secs(2));
-    let next = router.begin(None, start + Duration::from_secs(3));
-    assert_eq!(anonymous(&next), anonymous(&running));
+fn a_w3c_traceparent_yields_its_trace_id_and_junk_is_ignored() {
+    // Owner 2026-11-13 / SEP-414: when there is no X-Parcai-Filament header,
+    // the trace id in params._meta.traceparent groups calls into one filament.
+    // Setup: a valid W3C traceparent, then missing, empty, and malformed ones.
+    // Success: only the valid form returns the 32-hex trace id.
+    let meta = json!({
+        "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    });
+    assert_eq!(
+        trace_id_from_meta(Some(&meta)).as_deref(),
+        Some("4bf92f3577b34da6a3ce929d0e0e4736")
+    );
+    assert_eq!(trace_id_from_meta(None), None);
+    assert_eq!(trace_id_from_meta(Some(&json!({}))), None);
+    assert_eq!(
+        trace_id_from_meta(Some(&json!({"traceparent": "not-a-trace"}))),
+        None
+    );
+    assert_eq!(
+        trace_id_from_meta(Some(&json!({
+            "traceparent": "00-00000000000000000000000000000000-00f067aa0ba902b7-01"
+        }))),
+        None
+    );
+}
+
+#[test]
+fn three_distinct_trace_ids_in_a_row_earn_a_warning() {
+    // Owner 2026-11-13: a client with tracing on but no parent span sends a
+    // new trace id on every call (seen 2026-11-09). Setup: three different
+    // trace ids, then a repeat. Success: the third new one returns the
+    // warning; a shared id clears the streak.
+    let mut router = FilamentRouter::new();
+    assert!(router.note_trace("aaa").is_none());
+    assert!(router.note_trace("bbb").is_none());
+    let warn = router.note_trace("ccc").expect("third distinct");
+    assert!(warn.contains("trace"), "{warn}");
+    assert!(router.note_trace("ccc").is_none());
+}
+
+#[test]
+fn cast_starts_a_new_headerless_filament_unless_it_was_severed() {
+    // Owner 2026-11-13: `parcai cast` is how a developer starts a new
+    // header-less filament, and it does not lift a sever. Setup: one
+    // header-less call, a cast, another call; then a sever and a second cast.
+    // Success: the cast returns a new id that the next call uses; after the
+    // sever, cast refuses and header-less traffic stays on the severed filament.
+    let mut router = FilamentRouter::new();
+    let before = anonymous(&router.begin(None));
+    let cast = router.cast().expect("not severed");
+    assert_ne!(cast, before);
+    let after = router.begin(None);
+    assert_eq!(anonymous(&after), cast);
+    assert!(matches!(after, Scope::Anonymous { minted: false, .. }));
+
+    assert!(router.sever(cast));
+    assert_eq!(router.cast(), None);
+    assert_eq!(router.severed(false), Some(cast));
 }
 
 #[test]
 fn a_header_names_the_filament_and_skips_the_anonymous_one() {
     // X-Parcai-Filament is the documented way to choose a filament. Setup: an
-    // anonymous call is in flight, then a call and an initialize with the
-    // header. Success: the header value is passed on unchanged, and an
-    // initialize from a scoped client is not a conflict.
-    let start = Instant::now();
-    let mut router = FilamentRouter::new(Duration::from_secs(60));
-    let _running = router.begin(None, start);
-    let scoped = router.begin(Some("deploy-1"), start);
+    // anonymous call, then a call with the header. Success: the header value
+    // is passed on unchanged and the anonymous filament is untouched.
+    let mut router = FilamentRouter::new();
+    let unscoped = router.begin(None);
+    let scoped = router.begin(Some("deploy-1"));
     assert_eq!(scoped, Scope::Header("deploy-1".into()));
-    assert!(router.initialize(Some("deploy-1")).is_ok());
+    assert_eq!(anonymous(&router.begin(None)), anonymous(&unscoped));
 }
 
 #[test]
-fn a_severed_anonymous_filament_is_not_replaced_by_idle_or_initialize() {
+fn a_severed_anonymous_filament_keeps_refusing_headerless_traffic() {
     // Sever must hold against a rogue headerless loop (owner 2026-11-06).
-    // Setup: one anonymous call, then the operator severs that filament, then
-    // the loop waits past the idle window and sends initialize. Success: the
-    // router keeps reporting the severed filament for headerless traffic, so
-    // no fresh filament is minted; a scoped client is unaffected; severing a
-    // filament that is not the current anonymous one latches nothing.
-    let start = Instant::now();
-    let mut router = FilamentRouter::new(Duration::from_secs(60));
-    let first = router.begin(None, start);
-    router.finish(&first, start);
-    let severed = anonymous(&first);
+    // Setup: one anonymous call, then the operator severs that filament.
+    // Success: the router keeps reporting the severed filament for headerless
+    // traffic, so no fresh filament is minted; a scoped client is unaffected;
+    // severing a filament that is not the current anonymous one latches nothing.
+    let mut router = FilamentRouter::new();
+    let severed = anonymous(&router.begin(None));
 
     assert!(!router.sever(FilamentId::new()));
-    assert_eq!(router.severed(None), None);
+    assert_eq!(router.severed(false), None);
     assert!(router.sever(severed));
 
-    router.initialize(None).expect("initialize is answered");
-    let later = router.begin(None, start + Duration::from_secs(65));
-    assert_eq!(anonymous(&later), severed);
-    router.finish(&later, start + Duration::from_secs(65));
-    assert_eq!(router.severed(None), Some(severed));
-    assert_eq!(router.severed(Some("deploy-1")), None);
+    assert_eq!(anonymous(&router.begin(None)), severed);
+    assert_eq!(router.severed(false), Some(severed));
+    assert_eq!(router.severed(true), None);
 }
 
 fn anonymous(scope: &Scope) -> FilamentId {
     match scope {
         Scope::Anonymous { filament_id, .. } => *filament_id,
-        Scope::Header(_) => panic!("expected the anonymous filament"),
+        Scope::Header(_) | Scope::Trace(_) => panic!("expected the anonymous filament"),
     }
 }
 

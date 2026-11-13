@@ -2,7 +2,7 @@
 //! is mediated by the upstream adapter and the step log, not bare-forwarded.
 
 use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -43,7 +43,6 @@ fn a_tools_call_through_spin_records_a_step_and_stamps_the_token() {
     let seen_forward = std::sync::Arc::clone(&seen);
     let gateway = Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(move |_downstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             seen_forward.lock().unwrap().push(request.clone());
@@ -120,7 +119,6 @@ fn a_read_is_an_observation_linked_to_the_step_before_it() {
     proxy.set_credential(0, "mcp.example.com");
     let gateway = Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(|_downstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             let command = request["params"]["arguments"]["cli_command"]
@@ -211,7 +209,6 @@ fn sever_on_the_spin_socket_refuses_later_calls_on_a_named_filament() {
     let counter = Arc::clone(&forwarded);
     let gateway = Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(move |_downstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();

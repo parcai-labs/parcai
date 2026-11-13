@@ -14,6 +14,8 @@ pub enum CliCommand {
     },
     /// Ask the running `parcai spin` to finish in-flight calls and exit.
     Stop,
+    /// Ask the running `parcai spin` to start a new filament for calls without a header.
+    Cast,
     Trace {
         filament_id: String,
     },
@@ -54,9 +56,10 @@ pub enum ResolveOutcome {
 
 /// Every command `parcai help <command>` has a page for.
 /// `fila` is the short alias for `filaments`.
-pub const COMMANDS: [&str; 9] = [
+pub const COMMANDS: [&str; 10] = [
     "spin",
     "stop",
+    "cast",
     "filaments",
     "fila",
     "trace",
@@ -126,6 +129,12 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
                 return Err("parcai stop takes no arguments".into());
             }
             Ok(CliCommand::Stop)
+        }
+        "cast" => {
+            if args.next().is_some() {
+                return Err("parcai cast takes no arguments".into());
+            }
+            Ok(CliCommand::Cast)
         }
         "trace" => {
             let filament_id = args
@@ -247,6 +256,7 @@ pub fn help_text(topic: Option<&str>) -> Result<String, String> {
         None => OVERVIEW,
         Some("spin") => SPIN,
         Some("stop") => STOP,
+        Some("cast") => CAST,
         Some("filaments" | "fila") => FILAMENTS,
         Some("trace") => TRACE,
         Some("unwind") => UNWIND,
@@ -266,6 +276,7 @@ Usage: parcai <command> [arguments]
 Commands:
   spin [--port N]                            Run the MCP proxy in the foreground.
   stop                                       Ask the running proxy to finish its calls and exit.
+  cast                                       Start a new filament for calls without X-Parcai-Filament.
   filaments                                  List filaments and their undo counts (alias: fila).
   trace <filament_id>                        List every step of one filament.
   unwind <filament_id> <step> [--force]      Undo the steps after <step>, newest first.
@@ -279,7 +290,6 @@ Commands:
 Environment:
   PARCAI_DB           Path to the step log. Required by every command except help.
   PARCAI_PORT         Port for spin when --port is not given. Default 8080.
-  PARCAI_IDLE_SECS    Seconds with no call before an unlabeled harness gets a new filament. Default 60.
   PARCAI_DOWNSTREAMS  Upstream MCP servers, separated by \";;\": a command to start, or an https URL
                       with bearer_env=NAME or header_env=NAME naming the variable that holds its key,
                       or bearer_keychain=NAME or header_keychain=NAME for OS keychain entry parcai/NAME.
@@ -314,6 +324,18 @@ Usage: parcai stop
 
 Asks the running `parcai spin` for this PARCAI_DB to finish calls in flight and
 exit. Takes no arguments.
+";
+
+const CAST: &str = "\
+Usage: parcai cast
+
+Tool calls without an X-Parcai-Filament header all go to one filament until
+you run this. `parcai cast` asks the running `parcai spin` to start a new one,
+prints its id, and sends every later call without the header to it. Run it
+before each new agent run you want to undo on its own. Takes no arguments.
+
+A severed filament stays severed: after `parcai sever` on it, cast is refused
+until `parcai spin` restarts.
 ";
 
 const FILAMENTS: &str = "\
@@ -628,7 +650,6 @@ mod tests {
             "help",
             "PARCAI_DB",
             "PARCAI_PORT",
-            "PARCAI_IDLE_SECS",
             "PARCAI_DOWNSTREAMS",
         ] {
             assert!(overview.contains(word), "overview is missing {word}");
@@ -753,6 +774,20 @@ mod tests {
         assert!(parse_cli(&args("resolve run-1 4 --committed --failed")).is_err());
         assert!(help_text(Some("sever")).unwrap().contains("--now"));
         assert!(help_text(Some("resolve")).unwrap().contains("already"));
+    }
+
+    #[test]
+    fn cast_takes_no_arguments_and_has_a_help_page() {
+        // Owner 2026-11-13: `parcai cast` starts a new filament for tool calls
+        // without X-Parcai-Filament. Setup: the bare command, one with an
+        // extra word, and the help pages. Success: the bare form parses, the
+        // extra word is an error, and the overview and the cast page explain it.
+        assert_eq!(parse_cli(&args("cast")), Ok(CliCommand::Cast));
+        assert!(parse_cli(&args("cast now")).is_err());
+        assert!(help_text(None).unwrap().contains("\n  cast "));
+        let page = help_text(Some("cast")).unwrap();
+        assert!(page.starts_with("Usage: parcai cast"));
+        assert!(page.contains("X-Parcai-Filament"));
     }
 
     #[test]

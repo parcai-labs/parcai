@@ -30,6 +30,9 @@ use crate::hashing::{
 };
 use crate::mcp::HEADER_LABEL;
 
+/// Stored label prefix for a W3C trace id (Debt-012: never the filament itself).
+const TRACE_LABEL: &str = "trace:";
+
 /// Where a harness request goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
@@ -127,9 +130,6 @@ impl Proxy {
     }
 }
 
-/// JSON-RPC code for two un-scoped agents overlapping on the anonymous filament.
-pub const CONFLICT_CODE: i32 = -32000;
-
 /// Which filament a request belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Scope {
@@ -141,19 +141,37 @@ pub enum Scope {
     },
     /// The raw header value. The adapter process resolves it against the step log.
     Header(String),
+    /// A W3C `traceparent` trace id when no header was set (owner 2026-11-13).
+    Trace(String),
 }
 
-/// An un-scoped `initialize` arrived while an anonymous call was running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Conflict;
-
-/// The overlapping-initialize error. `id` is the initialize request's own id.
-pub fn conflict_reply(id: &Value) -> String {
-    error_reply(
-        id,
-        CONFLICT_CODE,
-        "Parcai Conflict: Concurrent execution detected on the anonymous filament. Set 'X-Parcai-Filament' or pass a session identifier to isolate concurrent agent trajectories.",
-    )
+/// The 32-hex trace id from a W3C `traceparent` in `_meta`, if it is well formed.
+pub fn trace_id_from_meta(meta: Option<&Value>) -> Option<String> {
+    let value = meta?.get("traceparent")?.as_str()?;
+    let mut parts = value.split('-');
+    let version = parts.next()?;
+    let trace_id = parts.next()?;
+    let parent_id = parts.next()?;
+    let flags = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if version.len() != 2 || !version.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if trace_id.len() != 32 || !trace_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if parent_id.len() != 16 || !parent_id.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if flags.len() != 2 || !flags.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if trace_id.chars().all(|c| c == '0') || parent_id.chars().all(|c| c == '0') {
+        return None;
+    }
+    Some(trace_id.to_ascii_lowercase())
 }
 
 /// JSON-RPC code for a call on a severed filament. Matches the adapter's refusal.
@@ -165,106 +183,83 @@ pub const UNWINDING_CODE: i32 = -32002;
 /// Reply to every headerless request once the anonymous filament is severed.
 pub const ANONYMOUS_SEVERED_MESSAGE: &str = "Parcai Error: Anonymous filament was severed by an operator.\nRestart the proxy ('parcai stop && parcai spin') or pass 'X-Parcai-Filament: <id>' to execute.";
 
-/// Anonymous mode assumes one agent calling one tool after another. The
-/// anonymous filament rotates on `initialize` and after `idle` with no call
-/// in flight. The idle clock starts when a call finishes.
+/// Anonymous mode assumes one agent calling one tool after another. Every
+/// call without a header lands on one anonymous filament until `cast` or a
+/// restart; neither `initialize` nor time starts a new one.
 ///
-/// Severing the active anonymous filament latches until the process exits:
-/// nothing rotates it, so a headerless loop cannot wait or re-initialize its
-/// way onto a fresh filament.
-#[derive(Debug)]
+/// Severing the active anonymous filament latches until the process exits,
+/// so a headerless loop cannot get onto a fresh filament.
+#[derive(Debug, Default)]
 pub struct FilamentRouter {
-    idle: Duration,
-    anonymous: Option<Anonymous>,
+    anonymous: Option<FilamentId>,
     anonymous_ingress_severed: bool,
-}
-
-#[derive(Debug)]
-struct Anonymous {
-    filament_id: FilamentId,
-    in_flight: usize,
-    last_finished: Instant,
+    last_trace: Option<String>,
+    distinct_trace_streak: u8,
 }
 
 impl FilamentRouter {
-    pub fn new(idle: Duration) -> Self {
-        Self {
-            idle,
-            anonymous: None,
-            anonymous_ingress_severed: false,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// An `initialize` from an un-scoped client starts a new anonymous
-    /// filament, unless a call on the current one is still running.
-    pub fn initialize(&mut self, header: Option<&str>) -> Result<(), Conflict> {
-        if header.is_some() {
-            return Ok(());
-        }
-        if self.anonymous_ingress_severed {
-            return Ok(());
-        }
-        if self.anonymous.as_ref().is_some_and(|a| a.in_flight > 0) {
-            return Err(Conflict);
-        }
-        self.anonymous = None;
-        Ok(())
-    }
-
-    pub fn begin(&mut self, header: Option<&str>, now: Instant) -> Scope {
+    pub fn begin(&mut self, header: Option<&str>) -> Scope {
         if let Some(value) = header {
             return Scope::Header(value.to_string());
         }
-        let stale = match &self.anonymous {
-            None => true,
-            Some(_) if self.anonymous_ingress_severed => false,
-            Some(a) => a.in_flight == 0 && now.duration_since(a.last_finished) >= self.idle,
-        };
-        if stale {
-            self.anonymous = Some(Anonymous {
-                filament_id: FilamentId::new(),
-                in_flight: 0,
-                last_finished: now,
-            });
-        }
-        let current = self.anonymous.as_mut().expect("anonymous filament");
-        current.in_flight += 1;
+        let minted = self.anonymous.is_none();
+        let filament_id = *self.anonymous.get_or_insert_with(FilamentId::new);
         Scope::Anonymous {
-            filament_id: current.filament_id,
-            minted: stale,
+            filament_id,
+            minted,
         }
+    }
+
+    /// Start a new anonymous filament now. `None` once the anonymous filament
+    /// is severed: only a restart lifts that.
+    pub fn cast(&mut self) -> Option<FilamentId> {
+        if self.anonymous_ingress_severed {
+            return None;
+        }
+        let filament_id = FilamentId::new();
+        self.anonymous = Some(filament_id);
+        Some(filament_id)
     }
 
     /// Latch if `filament_id` is the active anonymous filament. Returns whether it latched.
     pub fn sever(&mut self, filament_id: FilamentId) -> bool {
-        let active = self
-            .anonymous
-            .as_ref()
-            .is_some_and(|a| a.filament_id == filament_id);
+        let active = self.anonymous == Some(filament_id);
         if active {
             self.anonymous_ingress_severed = true;
         }
         active
     }
 
-    /// The severed anonymous filament, for a request without a header.
-    pub fn severed(&self, header: Option<&str>) -> Option<FilamentId> {
-        if header.is_some() || !self.anonymous_ingress_severed {
+    /// The severed anonymous filament, for a request that is not header- or
+    /// trace-scoped.
+    pub fn severed(&self, scoped: bool) -> Option<FilamentId> {
+        if scoped || !self.anonymous_ingress_severed {
             return None;
         }
-        self.anonymous.as_ref().map(|a| a.filament_id)
+        self.anonymous
     }
 
-    pub fn finish(&mut self, scope: &Scope, now: Instant) {
-        let Scope::Anonymous { filament_id, .. } = scope else {
-            return;
-        };
-        if let Some(current) = self.anonymous.as_mut() {
-            if current.filament_id == *filament_id && current.in_flight > 0 {
-                current.in_flight -= 1;
-                current.last_finished = now;
-            }
+    /// Record a trace id used as a filament signal. After three different ids
+    /// in a row, returns a warning: the client is likely minting a new trace
+    /// per call instead of wrapping the run in one parent span.
+    pub fn note_trace(&mut self, trace_id: &str) -> Option<&'static str> {
+        if self.last_trace.as_deref() == Some(trace_id) {
+            self.distinct_trace_streak = 0;
+            return None;
         }
+        self.last_trace = Some(trace_id.to_string());
+        self.distinct_trace_streak = self.distinct_trace_streak.saturating_add(1);
+        if self.distinct_trace_streak < 3 {
+            return None;
+        }
+        self.distinct_trace_streak = 0;
+        Some(
+            "parcai: three different trace ids in a row; each call is likely opening its own trace. Wrap the agent run in one parent span, or set X-Parcai-Filament.",
+        )
     }
 }
 
@@ -741,10 +736,10 @@ pub struct Gateway {
 }
 
 impl Gateway {
-    pub fn new(proxy: Proxy, idle: Duration, forward: Forward) -> Self {
+    pub fn new(proxy: Proxy, forward: Forward) -> Self {
         Self {
             proxy,
-            router: Mutex::new(FilamentRouter::new(idle)),
+            router: Mutex::new(FilamentRouter::new()),
             forward: Arc::new(Mutex::new(Some(forward))),
             in_flight: AtomicUsize::new(0),
             database: None,
@@ -764,15 +759,18 @@ impl Gateway {
             Err(error) => return Some(error_reply(&Value::Null, -32700, &error.to_string())),
         };
         let id = request.get("id").cloned()?;
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        let trace_id = header
+            .is_none()
+            .then(|| trace_id_from_meta(request.pointer("/params/_meta")))
+            .flatten();
+        if self
+            .router
+            .lock()
+            .expect("router")
+            .severed(header.is_some() || trace_id.is_some())
+            .is_some()
         {
-            let mut router = self.router.lock().expect("router");
-            if router.severed(header).is_some() {
-                return Some(error_reply(&id, SEVERED_CODE, ANONYMOUS_SEVERED_MESSAGE));
-            }
-            if method == "initialize" && router.initialize(header).is_err() {
-                return Some(conflict_reply(&id));
-            }
+            return Some(error_reply(&id, SEVERED_CODE, ANONYMOUS_SEVERED_MESSAGE));
         }
         match self.proxy.handle(body) {
             Err(error) => Some(error_reply(&id, -32700, &error)),
@@ -781,11 +779,19 @@ impl Gateway {
                 downstream,
                 message,
             }) => {
-                let scope = self
-                    .router
-                    .lock()
-                    .expect("router")
-                    .begin(header, Instant::now());
+                let scope = {
+                    let mut router = self.router.lock().expect("router");
+                    if let Some(value) = header {
+                        Scope::Header(value.to_string())
+                    } else if let Some(trace_id) = trace_id {
+                        if let Some(warning) = router.note_trace(&trace_id) {
+                            eprintln!("{warning}");
+                        }
+                        Scope::Trace(trace_id)
+                    } else {
+                        router.begin(None)
+                    }
+                };
                 if let Scope::Anonymous {
                     filament_id,
                     minted: true,
@@ -794,18 +800,9 @@ impl Gateway {
                     eprintln!("parcai: anonymous filament {filament_id}");
                 }
                 if let Some(refusal) = self.refuse_unwinding(&id, &scope) {
-                    self.router
-                        .lock()
-                        .expect("router")
-                        .finish(&scope, Instant::now());
                     return Some(refusal);
                 }
-                let result = self.dispatch_tools_call(&id, downstream, &message, &scope);
-                self.router
-                    .lock()
-                    .expect("router")
-                    .finish(&scope, Instant::now());
-                Some(result)
+                Some(self.dispatch_tools_call(&id, downstream, &message, &scope))
             }
         }
     }
@@ -949,6 +946,9 @@ impl Gateway {
                         log.filament_for_label(&format!("{}{value}", crate::mcp::HEADER_LABEL))?
                     }
                 },
+                Scope::Trace(trace_id) => {
+                    log.filament_for_label(&format!("{TRACE_LABEL}{trace_id}"))?
+                }
             };
             let Some(filament_id) = filament_id else {
                 return Ok(None);
@@ -967,6 +967,11 @@ impl Gateway {
             )),
             Err(error) => Some(error_reply(id, -32603, &error.to_string())),
         }
+    }
+
+    /// Start a new anonymous filament for headerless calls. `None` after a sever.
+    pub fn cast(&self) -> Option<FilamentId> {
+        self.router.lock().expect("router").cast()
     }
 
     /// Latch headerless ingress if `filament_id` is the active anonymous filament.
@@ -1055,27 +1060,39 @@ fn ensure_scope_filament(
                 .map_err(|error| error.to_string())?;
             Ok(*filament_id)
         }
-        Scope::Header(value) => {
-            if let Ok(filament_id) = FilamentId::parse(value) {
-                return match log.filament_exists(filament_id) {
-                    Ok(true) => Ok(filament_id),
-                    Ok(false) => Err(format!("unknown filament {value}")),
-                    Err(error) => Err(error.to_string()),
-                };
-            }
-            let label = format!("{HEADER_LABEL}{value}");
-            if let Some(filament_id) = log
-                .filament_for_label(&label)
-                .map_err(|error| error.to_string())?
-            {
-                return Ok(filament_id);
-            }
-            let filament_id = FilamentId::new();
-            log.ensure_filament(filament_id, credential_id, None, Some(&label))
-                .map_err(|error| error.to_string())?;
-            Ok(filament_id)
+        Scope::Header(value) => ensure_labeled_filament(log, credential_id, HEADER_LABEL, value),
+        Scope::Trace(trace_id) => {
+            ensure_labeled_filament(log, credential_id, TRACE_LABEL, trace_id)
         }
     }
+}
+
+fn ensure_labeled_filament(
+    log: &mut ParcaiDb,
+    credential_id: &str,
+    prefix: &str,
+    value: &str,
+) -> Result<FilamentId, String> {
+    if prefix == HEADER_LABEL {
+        if let Ok(filament_id) = FilamentId::parse(value) {
+            return match log.filament_exists(filament_id) {
+                Ok(true) => Ok(filament_id),
+                Ok(false) => Err(format!("unknown filament {value}")),
+                Err(error) => Err(error.to_string()),
+            };
+        }
+    }
+    let label = format!("{prefix}{value}");
+    if let Some(filament_id) = log
+        .filament_for_label(&label)
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(filament_id);
+    }
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, credential_id, None, Some(&label))
+        .map_err(|error| error.to_string())?;
+    Ok(filament_id)
 }
 
 /// Put parcai's filament choice in `params._meta`. A client cannot set these keys.
@@ -1099,11 +1116,14 @@ fn with_scope(message: &str, scope: &Scope) -> String {
         Scope::Header(value) => {
             meta.insert("parcai/filament".into(), json!(value));
         }
+        Scope::Trace(trace_id) => {
+            meta.insert("parcai/filament".into(), json!(trace_id));
+        }
     }
     request.to_string()
 }
 
-/// One line on the `parcai spin` control socket: `stop` or `sever <filament_id>`.
+/// One line on the `parcai spin` control socket: `stop`, `cast`, or `sever <filament_id>`.
 pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String {
     let mut words = line.split_whitespace();
     match (words.next(), words.next(), words.next()) {
@@ -1112,6 +1132,13 @@ pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String 
             eprintln!("parcai: stopping after calls in flight");
             json!({"ok": true, "stopping": true}).to_string()
         }
+        (Some("cast"), None, None) => match gateway.cast() {
+            Some(filament_id) => {
+                eprintln!("parcai: anonymous filament {filament_id} (cast)");
+                json!({"ok": true, "filament_id": filament_id.to_string()}).to_string()
+            }
+            None => json!({"ok": false, "error": "the anonymous filament is severed; restart parcai spin ('parcai stop && parcai spin') to start a new one"}).to_string(),
+        },
         (Some("sever"), Some(id), None) => match FilamentId::parse(id) {
             Ok(filament_id) => {
                 let latched = gateway.sever(filament_id);
@@ -1144,7 +1171,6 @@ pub fn spin_socket_path(database: &std::path::Path) -> std::path::PathBuf {
 /// last call in flight. Calls on a filament `database` marks `UNWINDING` are refused.
 pub fn spin(
     port: u16,
-    idle: Duration,
     stop: Arc<AtomicBool>,
     socket: std::path::PathBuf,
     database: &std::path::Path,
@@ -1153,7 +1179,7 @@ pub fn spin(
         .map_err(|error| format!("127.0.0.1:{port}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
     let (proxy, forward) = start_downstreams()?;
-    let gateway = Arc::new(Gateway::new(proxy, idle, forward).with_database(database));
+    let gateway = Arc::new(Gateway::new(proxy, forward).with_database(database));
     let control = Arc::clone(&gateway);
     let stopper = Arc::clone(&stop);
     crate::control::listen_in_background(socket, move |line| {

@@ -22,7 +22,6 @@ fn echo_gateway() -> Arc<Gateway> {
     );
     Arc::new(Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(|_downstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())
@@ -63,6 +62,22 @@ fn send(address: &str, method: &str, headers: &[(&str, &str)], body: &str) -> (u
 
 fn call(id: u64) -> String {
     json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": "provision_aws_ec2", "arguments": {}}}).to_string()
+}
+
+fn call_with_trace(id: u64, trace_id: &str) -> String {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "method": "tools/call",
+        "params": {
+            "name": "provision_aws_ec2",
+            "arguments": {},
+            "_meta": {
+                "traceparent": format!("00-{trace_id}-00f067aa0ba902b7-01")
+            }
+        }
+    })
+    .to_string()
 }
 
 #[test]
@@ -112,13 +127,12 @@ fn a_harness_posts_to_mcp_and_parcai_passes_the_filament_downstream() {
 
 #[test]
 fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
-    // A rogue headerless loop must not escape sever by waiting out the idle
-    // window or re-initializing (owner 2026-11-06). Setup: a 50 ms idle
-    // window, one headerless call, then `sever <id>` on the spin control
-    // socket and a pause past the window. Success: every later headerless
-    // request, initialize included, gets -32001 with the owner's "severed by
-    // an operator" text and never reaches the adapter; a call with the header
-    // still does; `stop` on the same socket sets the stop flag.
+    // A rogue headerless loop must not escape sever (owner 2026-11-06).
+    // Setup: one headerless call, then `sever <id>` on the spin control
+    // socket. Success: every later headerless request, initialize included,
+    // gets -32001 with the owner's "severed by an operator" text and never
+    // reaches the adapter; a call with the header still does; `stop` on the
+    // same socket sets the stop flag.
     let forwarded = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&forwarded);
     let mut proxy = Proxy::new();
@@ -128,7 +142,6 @@ fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
     );
     let gateway = Arc::new(Gateway::new(
         proxy,
-        Duration::from_millis(50),
         Box::new(move |_downstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();
@@ -148,7 +161,6 @@ fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
     assert_eq!(reply["ok"], true);
     assert_eq!(reply["anonymous_ingress_severed"], true);
 
-    thread::sleep(Duration::from_millis(120));
     let init = json!({"jsonrpc": "2.0", "id": 5, "method": "initialize", "params": {}}).to_string();
     for (id, request) in [(5, init), (6, call(6))] {
         let (status, body) = send(&address, "POST", &[], &request);
@@ -180,12 +192,46 @@ fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
 }
 
 #[test]
-fn initialize_during_a_running_anonymous_call_gets_the_conflict_error() {
-    // A second un-scoped agent is visible only as an initialize while a call
-    // is in flight. Setup: the downstream holds one headerless call open, and
-    // an initialize arrives on another connection. Success: the initialize
-    // gets -32000 with its own id, and stopping parcai waits for the held call
-    // to finish instead of cutting it.
+fn cast_on_the_spin_socket_moves_headerless_calls_to_a_new_filament() {
+    // Owner 2026-11-13: `parcai cast` asks the running spin to start a new
+    // header-less filament and prints its id; it does not lift a sever.
+    // Setup: one headerless call, `cast` on the control socket, another call,
+    // then `sever` of the new filament and a second `cast`. Success: the first
+    // cast replies with a new filament id, the next call carries that id, and
+    // the cast after the sever is refused with a message naming the restart.
+    let gateway = echo_gateway();
+    let (address, stop, handle) = start(Arc::clone(&gateway));
+    let filament = |reply: &str| {
+        let reply: Value = serde_json::from_str(reply).unwrap();
+        reply["result"]["meta"]["parcai/filament_id"].clone()
+    };
+
+    let before = filament(&send(&address, "POST", &[], &call(1)).1);
+    let cast: Value = serde_json::from_str(&spin_control("cast", &gateway, &stop)).unwrap();
+    assert_eq!(cast["ok"], true, "{cast}");
+    assert_ne!(cast["filament_id"], before);
+    let after = filament(&send(&address, "POST", &[], &call(2)).1);
+    assert_eq!(after, cast["filament_id"]);
+
+    let id = cast["filament_id"].as_str().unwrap();
+    spin_control(&format!("sever {id}"), &gateway, &stop);
+    let refused: Value = serde_json::from_str(&spin_control("cast", &gateway, &stop)).unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().unwrap().contains("parcai spin"));
+
+    stop.store(true, Ordering::SeqCst);
+    handle.join().unwrap();
+}
+
+#[test]
+fn overlapping_headerless_calls_each_after_initialize_share_one_filament() {
+    // Owner 2026-11-13: an initialize no longer starts a new filament. A
+    // default LangChain agent sends initialize before every tool call and
+    // may send two calls at once. Setup: the downstream holds one headerless
+    // call open; an initialize and a second headerless call arrive on other
+    // connections. Success: the initialize is answered, not refused; both
+    // calls succeed on the same filament; stopping parcai waits for the held
+    // calls instead of cutting them.
     let (release, gate) = mpsc::channel::<()>();
     let gate = Mutex::new(gate);
     let (entered_tx, entered) = mpsc::channel::<()>();
@@ -197,18 +243,17 @@ fn initialize_during_a_running_anonymous_call_gets_the_conflict_error() {
     );
     let gateway = Arc::new(Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(move |_downstream, message| {
             entered_tx.lock().unwrap().send(()).unwrap();
             gate.lock().unwrap().recv().unwrap();
             let request: Value = serde_json::from_str(message).unwrap();
-            Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {}}).to_string())
+            Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())
         }),
     ));
     let (address, stop, handle) = start(gateway);
 
-    let held_address = address.clone();
-    let held = thread::spawn(move || send(&held_address, "POST", &[], &call(1)));
+    let first_address = address.clone();
+    let first = thread::spawn(move || send(&first_address, "POST", &[], &call(1)));
     entered.recv().unwrap();
 
     let init = json!({"jsonrpc": "2.0", "id": 9, "method": "initialize", "params": {}}).to_string();
@@ -216,14 +261,91 @@ fn initialize_during_a_running_anonymous_call_gets_the_conflict_error() {
     assert_eq!(status, 200);
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(body["id"], 9);
-    assert_eq!(body["error"]["code"], -32000);
+    assert!(body.get("error").is_none(), "{body}");
+
+    let second_address = address.clone();
+    let second = thread::spawn(move || send(&second_address, "POST", &[], &call(2)));
+    thread::sleep(Duration::from_millis(200));
 
     stop.store(true, Ordering::SeqCst);
     thread::sleep(Duration::from_millis(200));
-    assert!(!handle.is_finished(), "stop waits for the call in flight");
+    assert!(!handle.is_finished(), "stop waits for the calls in flight");
     release.send(()).unwrap();
-    assert_eq!(held.join().unwrap().0, 200);
+    let first: Value = serde_json::from_str(&first.join().unwrap().1).unwrap();
+    entered.recv().unwrap();
+    release.send(()).unwrap();
+    let second: Value = serde_json::from_str(&second.join().unwrap().1).unwrap();
+    let filament = |reply: &Value| reply["result"]["meta"]["parcai/filament_id"].clone();
+    assert!(filament(&first).is_string(), "{first}");
+    assert_eq!(filament(&first), filament(&second));
     handle.join().unwrap();
+}
+
+#[test]
+fn a_shared_traceparent_groups_calls_and_a_header_wins() {
+    // Owner 2026-11-13: read the W3C trace id when there is no header; the
+    // header still wins. Setup: a real PARCAI_DB, two calls with the same
+    // traceparent, one with a different id, then a call that has both a
+    // header and a third trace id. Success: the first two share one
+    // filament, the third is alone, and the headed call lands on the header
+    // label rather than the trace.
+    use parcai::ParcaiDb;
+
+    let dir = std::env::temp_dir().join(format!("parcai_spin_trace_{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let mut proxy = Proxy::new();
+    proxy.learn(
+        0,
+        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+    );
+    let gateway = Gateway::new(
+        proxy,
+        Box::new(|_downstream, message| {
+            let request: Value = serde_json::from_str(message).unwrap();
+            Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": true}}).to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let tid_a = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let tid_b = "5bf92f3577b34da6a3ce929d0e0e4736";
+    let tid_c = "6bf92f3577b34da6a3ce929d0e0e4736";
+    for (id, body, header) in [
+        (1u64, call_with_trace(1, tid_a), None),
+        (2, call_with_trace(2, tid_a), None),
+        (3, call_with_trace(3, tid_b), None),
+        (4, call_with_trace(4, tid_c), Some("deploy-1")),
+    ] {
+        let reply: Value = serde_json::from_str(&gateway.handle(&body, header).unwrap()).unwrap();
+        assert!(reply.get("error").is_none(), "id={id}: {reply}");
+    }
+
+    let db = ParcaiDb::open_readonly(&db_path).unwrap();
+    let a = db
+        .filament_for_label(&format!("trace:{tid_a}"))
+        .unwrap()
+        .expect("trace a");
+    let b = db
+        .filament_for_label(&format!("trace:{tid_b}"))
+        .unwrap()
+        .expect("trace b");
+    let headed = db
+        .filament_for_label("header:deploy-1")
+        .unwrap()
+        .expect("header");
+    assert_ne!(a, b);
+    assert_ne!(a, headed);
+    assert_eq!(db.last_step(a).unwrap(), 2);
+    assert_eq!(db.last_step(b).unwrap(), 1);
+    assert_eq!(db.last_step(headed).unwrap(), 1);
+    assert!(db
+        .filament_for_label(&format!("trace:{tid_c}"))
+        .unwrap()
+        .is_none());
+
+    drop(db);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -256,7 +378,6 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     );
     let gateway = Gateway::new(
         proxy,
-        Duration::from_secs(60),
         Box::new(move |_downstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();
