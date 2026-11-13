@@ -44,9 +44,9 @@ def test_langgraph_rewind_leaves_the_instance_and_dns_record():
 
 
 @pytest.fixture(scope="module")
-def kernel_binary() -> Path:
+def demo_binary() -> Path:
     subprocess.check_call(
-        ["cargo", "build", "--bin", "time-travel-kernel", "--quiet"],
+        ["cargo", "build", "--example", "time_travel_demo", "--quiet"],
         cwd=REPO_ROOT,
     )
     metadata = json.loads(
@@ -56,16 +56,16 @@ def kernel_binary() -> Path:
             text=True,
         )
     )
-    binary = Path(metadata["target_directory"]) / "debug" / "time-travel-kernel"
+    binary = Path(metadata["target_directory"]) / "debug" / "examples" / "time_travel_demo"
     assert binary.is_file()
     return binary
 
 
-def test_graph_rewind_leaves_runtime_resources_in_place(kernel_binary: Path):
+def test_graph_rewind_leaves_runtime_resources_in_place(demo_binary: Path):
     # Tools go through the runtime, and LangGraph still rewinds its own
     # checkpoint. The graph does not ask the runtime to unwind. Success: the
     # original instance and DNS record are still there beside the new ones.
-    cloud = RuntimeCloud(kernel_binary)
+    cloud = RuntimeCloud(demo_binary)
     try:
         resources = run_until_slack_pause(cloud)
     finally:
