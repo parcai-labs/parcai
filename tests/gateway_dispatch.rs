@@ -365,6 +365,14 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
         terminate.contains("terminate-instances") && terminate.contains("i-9"),
         "{terminate}"
     );
+    let progress = std::fs::read_to_string(parcai::unwind_progress_path(&db_path, filament_id))
+        .unwrap_or_default();
+    assert!(
+        progress.contains("undo")
+            && progress.contains("terminate-instances")
+            && progress.contains("ok"),
+        "{progress}"
+    );
 
     let log = ParcaiDb::open_readonly(&db_path).unwrap();
     assert!(!log.is_unwinding(filament_id).unwrap());

@@ -8,10 +8,10 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parcai::db::{ParcaiDb, PolicyOutcome, StepInsert};
-use parcai::proxy::spin_socket_path;
+use parcai::proxy::{spin_socket_path, unwind_report_path};
 use parcai::{
-    canonical_json, ActionTarget, CompensationHandle, CompensationLog, FilamentId,
-    PendingCompensation, StepId,
+    canonical_json, unwind_progress_path, ActionTarget, CompensationHandle, CompensationLog,
+    FilamentId, PendingCompensation, StepId,
 };
 use serde_json::json;
 
@@ -263,5 +263,80 @@ fn ctrl_c_while_waiting_requests_abort() {
     assert!(finished.success(), "{collected}");
     assert!(collected.contains("Abort requested"), "{collected}");
     drop(stdin);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn filaments_shows_a_pivot_halt_after_the_walk() {
+    // Owner 2026-11-13: a detached developer looks at `parcai filaments` to see
+    // that an unwind stopped. Setup: one filament and a finished report that
+    // halted at step 3. Success: the listing says IDLE and names that halt.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    std::fs::write(
+        unwind_report_path(&database, filament_id),
+        r#"{"ok":true,"undone":[],"halted_at":3,"aborted":false,"notice":null}"#,
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["filaments"])
+        .env("PARCAI_DB", &database)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(
+        stdout.contains("IDLE") && stdout.contains("halted at step 3 (Pivot, no undo)"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_follow_prints_lines_from_a_running_unwind() {
+    // Owner 2026-11-13: `parcai trace --follow` re-enters a live unwind.
+    // Setup: the filament is UNWINDING, then a progress line and a finished
+    // report appear. Success: stdout contains the step line and the command exits.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    ParcaiDb::open(&database)
+        .unwrap()
+        .begin_unwind(filament_id)
+        .unwrap();
+    let progress = unwind_progress_path(&database, filament_id);
+    let report = unwind_report_path(&database, filament_id);
+
+    let child = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["trace", &filament_id.to_string(), "--follow"])
+        .env("PARCAI_DB", &database)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::fs::write(
+        &progress,
+        "step 1  undo   call_aws -> terminate-instances   urn\n",
+    )
+    .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    ParcaiDb::open(&database)
+        .unwrap()
+        .finish_unwind(filament_id)
+        .unwrap();
+    std::fs::write(
+        &report,
+        r#"{"ok":true,"undone":["call_aws"],"halted_at":null}"#,
+    )
+    .unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("terminate-instances"), "{stdout}");
     let _ = std::fs::remove_dir_all(&dir);
 }

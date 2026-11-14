@@ -18,6 +18,8 @@ pub enum CliCommand {
     Cast,
     Trace {
         filament_id: String,
+        /// Print the live unwind lines until the walk finishes.
+        follow: bool,
     },
     Unwind {
         filament_id: String,
@@ -139,14 +141,26 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
             Ok(CliCommand::Cast)
         }
         "trace" => {
-            let filament_id = args
-                .next()
-                .ok_or("usage: parcai trace <filament_id>")?
-                .to_string();
-            if args.next().is_some() {
-                return Err("parcai trace takes one filament id".into());
+            let mut filament_id = None;
+            let mut follow = false;
+            for token in args.by_ref() {
+                if token == "--follow" {
+                    if follow {
+                        return Err("pass --follow once".into());
+                    }
+                    follow = true;
+                    continue;
+                }
+                if filament_id.is_some() {
+                    return Err(format!("unexpected argument {token}"));
+                }
+                filament_id = Some(token.to_string());
             }
-            Ok(CliCommand::Trace { filament_id })
+            let filament_id = filament_id.ok_or("usage: parcai trace <filament_id> [--follow]")?;
+            Ok(CliCommand::Trace {
+                filament_id,
+                follow,
+            })
         }
         "unwind" => parse_unwind(&mut args),
         "sever" => parse_sever(&mut args),
@@ -280,7 +294,7 @@ Commands:
   stop                                       Ask the running proxy to finish its calls and exit.
   cast                                       Start a new filament for calls without X-Parcai-Filament.
   filaments                                  List filaments and their undo counts (alias: fila).
-  trace <filament_id>                        List every step of one filament.
+  trace <filament_id> [--follow]             List every step of one filament. --follow shows a live unwind.
   unwind <filament_id> <step> [--force] [--detach]  Undo the steps after <step>, newest first.
   unwind <filament_id> --all [--force] [--detach]   Undo the whole filament, newest first.
   unwind <filament_id> --force-all [--detach]       Same as --all --force: pass every Pivot.
@@ -344,19 +358,26 @@ const FILAMENTS: &str = "\
 Usage: parcai filaments
        parcai fila
 
-Lists every filament in PARCAI_DB: id, created, last active, resolved, undone
-(compensated), and Pivot (irreversible) counts. Takes no arguments. `fila` is a
-short alias for `filaments`.
+Lists every filament in PARCAI_DB: id, state, the latest unwind result, created,
+last active, resolved, undone (compensated), and Pivot (irreversible) counts.
+Takes no arguments. `fila` is a short alias for `filaments`. A filament that is
+`UNWINDING` is in the middle of an undo. After the walk, the result says
+`undone`, `aborted`, or `halted at step N`.
 ";
 
 const TRACE: &str = "\
-Usage: parcai trace <filament_id>
+Usage: parcai trace <filament_id> [--follow]
 
 Lists every step of one filament: step number, status, operation, resource.
 Step numbers start at 1 and are the numbers `parcai unwind` takes.
 
+  --follow   Re-enter a live unwind. Prints each step line as it happens, then
+             exits when the walk finishes. If the walk already finished, prints
+             the lines it saved and exits.
+
 Example:
   parcai trace <filament_id>
+  parcai trace <filament_id> --follow
 ";
 
 const UNWIND: &str = "\

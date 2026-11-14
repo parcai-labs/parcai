@@ -42,5 +42,6 @@ pub use hashing::{
     CanonicalJsonError, FilamentId, StepId,
 };
 pub use unwind::{
-    plan_unwind, unwind_filament, PivotPass, UnwindPlan, UnwindReport, UnwindRequest,
+    plan_unwind, unwind_filament, unwind_outcome, unwind_progress_path, PivotPass, UnwindPlan,
+    UnwindReport, UnwindRequest,
 };

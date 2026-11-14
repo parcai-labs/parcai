@@ -15,7 +15,8 @@ use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::{spin_socket_path, unwind_report_path};
 use parcai::{
-    confirmed, plan_unwind, AbortOutcome, CliCommand, OperatorResolution, ParcaiDb, StepId,
+    confirmed, plan_unwind, unwind_outcome, unwind_progress_path, AbortOutcome, CliCommand,
+    OperatorResolution, ParcaiDb, StepId,
 };
 
 fn main() -> ExitCode {
@@ -50,7 +51,16 @@ fn main() -> ExitCode {
         CliCommand::Stop => print_stop(&database),
         CliCommand::Cast => cast(&database),
         CliCommand::Filaments => print_filaments(&database),
-        CliCommand::Trace { filament_id } => print_trace(&database, &filament_id),
+        CliCommand::Trace {
+            filament_id,
+            follow,
+        } => {
+            if follow {
+                follow_unwind(&database, &filament_id)
+            } else {
+                print_trace(&database, &filament_id)
+            }
+        }
         CliCommand::Unwind {
             filament_id,
             keep_step,
@@ -351,11 +361,23 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    println!("filament_id\tcreated\tlast_active\tresolved\tcompensated\tirreversible");
+    println!(
+        "filament_id\tstate\tunwind\tcreated\tlast_active\tresolved\tcompensated\tirreversible"
+    );
     for filament in filaments {
+        let report = FilamentId::parse(&filament.filament_id)
+            .ok()
+            .and_then(|id| std::fs::read_to_string(unwind_report_path(database, id)).ok());
+        let outcome = unwind_outcome(&filament.state, report.as_deref());
+        let unwind = outcome
+            .strip_prefix(&filament.state)
+            .unwrap_or(&outcome)
+            .trim();
         println!(
-            "{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             filament.filament_id,
+            filament.state,
+            unwind,
             filament.created_at,
             filament.last_active_at,
             filament.resolved,
@@ -395,6 +417,59 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
         );
     }
     ExitCode::SUCCESS
+}
+
+fn follow_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
+    let Ok(id) = FilamentId::parse(filament_id) else {
+        eprintln!("filament_id is not a runtime id");
+        return ExitCode::from(2);
+    };
+    let progress_path = unwind_progress_path(database, id);
+    let report_path = unwind_report_path(database, id);
+    let mut shown = 0usize;
+    let mut saw_line = false;
+    for _ in 0..400 {
+        if let Some(next) = new_progress(&progress_path, &mut shown) {
+            print!("{next}");
+            let _ = io::stdout().flush();
+            saw_line = true;
+        }
+        let running = ParcaiDb::open_readonly(database)
+            .and_then(|log| log.is_unwinding(id))
+            .unwrap_or(false);
+        if report_path.exists() && !running {
+            if let Some(next) = new_progress(&progress_path, &mut shown) {
+                print!("{next}");
+            }
+            return ExitCode::SUCCESS;
+        }
+        if !running && !report_path.exists() && saw_line {
+            return ExitCode::SUCCESS;
+        }
+        if !running && !report_path.exists() && !progress_path.exists() {
+            println!("No unwind is running for {filament_id}.");
+            return ExitCode::SUCCESS;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    if !saw_line {
+        println!("No unwind is running for {filament_id}.");
+    }
+    ExitCode::SUCCESS
+}
+
+/// Bytes appended to the progress file since `shown`.
+fn new_progress(path: &std::path::Path, shown: &mut usize) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    if text.len() < *shown {
+        *shown = 0;
+    }
+    if text.len() == *shown {
+        return None;
+    }
+    let next = text[*shown..].to_string();
+    *shown = text.len();
+    Some(next)
 }
 
 fn send_unwind(
@@ -478,6 +553,8 @@ fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
         return ExitCode::from(2);
     };
     let report_path = unwind_report_path(database, id);
+    let progress_path = unwind_progress_path(database, id);
+    let mut shown = 0usize;
     loop {
         if leave.load(Ordering::SeqCst) {
             println!(
@@ -488,7 +565,14 @@ fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
         if abort.load(Ordering::SeqCst) {
             return abort_unwind(database, filament_id);
         }
+        if let Some(next) = new_progress(&progress_path, &mut shown) {
+            print!("{next}");
+            let _ = io::stdout().flush();
+        }
         if let Ok(text) = std::fs::read_to_string(&report_path) {
+            if let Some(next) = new_progress(&progress_path, &mut shown) {
+                print!("{next}");
+            }
             println!("{text}");
             return if text.contains("\"ok\":false") {
                 ExitCode::from(1)

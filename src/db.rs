@@ -338,6 +338,13 @@ pub struct FilamentSummary {
     pub state: String,
 }
 
+impl ParcaiDb {
+    /// The `PARCAI_DB` path this log was opened with. In-memory logs have none.
+    pub fn database_path(&self) -> Option<&std::path::Path> {
+        self.database.as_deref()
+    }
+}
+
 /// What `parcai unwind <filament_id> --abort` found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AbortOutcome {

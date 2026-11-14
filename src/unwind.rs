@@ -5,6 +5,11 @@
 //! (a committed step with no inverse) stops the walk unless the caller passes
 //! every Pivot.
 
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
 use serde_json::Value;
 
 use crate::adapter::{
@@ -195,6 +200,11 @@ where
     let rows = log
         .unwind_rows(filament_id, request.keep_through)
         .map_err(log_error)?;
+    let progress = log.database_path().map(|database| {
+        let path = unwind_progress_path(database, filament_id);
+        let _ = std::fs::remove_file(&path);
+        path
+    });
     let mut undone = Vec::new();
     let mut halted_at = None;
     let mut aborted = false;
@@ -206,61 +216,107 @@ where
         }
         match action {
             Walk::Halt(row) => {
+                say(
+                    progress.as_deref(),
+                    &format!(
+                        "step {}  halt   Pivot  no undo   {}",
+                        row.step_id,
+                        place(&row)
+                    ),
+                );
                 halted_at = Some(row.step_id);
                 break;
             }
-            Walk::Probe(row) => match probe_unknown(adapter, log, filament_id, &row)? {
-                ProbeSettlement::Continue => {}
-                ProbeSettlement::Undo(handle) => {
-                    let envelope = DispatchEnvelope::new(
-                        handle.adapter_id.clone(),
-                        handle.inverse_operation.clone(),
-                        handle.resource_ref.clone(),
-                        handle.payload.clone(),
-                    );
-                    let dispatched = dispatch(
-                        adapter,
-                        log,
-                        envelope,
-                        handle.idempotency_token.clone(),
-                        None,
-                    )?;
-                    dispatched.output?;
-                    log.mark_compensated(&handle.handle_id).map_err(log_error)?;
-                    undone.push(handle);
+            Walk::Probe(row) => {
+                let started = Instant::now();
+                say(
+                    progress.as_deref(),
+                    &format!(
+                        "step {}  probe  {}   {}",
+                        row.step_id,
+                        row.operation,
+                        place(&row)
+                    ),
+                );
+                match probe_unknown(adapter, log, filament_id, &row)? {
+                    ProbeSettlement::Continue => {
+                        say(
+                            progress.as_deref(),
+                            &format!(
+                                "step {}  ok     {}ms  not applied",
+                                row.step_id,
+                                started.elapsed().as_millis()
+                            ),
+                        );
+                    }
+                    ProbeSettlement::Undo(handle) => {
+                        undo_one(
+                            adapter,
+                            log,
+                            progress.as_deref(),
+                            &mut undone,
+                            &row,
+                            handle,
+                            started,
+                        )?;
+                    }
+                    ProbeSettlement::Halt {
+                        step_id,
+                        notice: why,
+                    } => {
+                        say(
+                            progress.as_deref(),
+                            &format!(
+                                "step {step_id}  halted {}ms\n        Cannot tell whether this step landed. parcai resolve {filament_id} {step_id} --committed, or --failed.",
+                                started.elapsed().as_millis()
+                            ),
+                        );
+                        halted_at = Some(step_id);
+                        notice = Some(why);
+                        break;
+                    }
                 }
-                ProbeSettlement::Halt {
-                    step_id,
-                    notice: why,
-                } => {
-                    halted_at = Some(step_id);
-                    notice = Some(why);
-                    break;
-                }
-            },
+            }
             Walk::Skip(row) => {
+                say(
+                    progress.as_deref(),
+                    &format!(
+                        "step {}  skip   {}   {}",
+                        row.step_id,
+                        row.operation,
+                        place(&row)
+                    ),
+                );
                 log.mark_bypassed(&row.action_token).map_err(log_error)?;
+                say(
+                    progress.as_deref(),
+                    &format!("step {}  skipped", row.step_id),
+                );
             }
             Walk::Undo(row) => {
-                let Some(handle) = row.handle else {
+                let Some(handle) = row.handle.clone() else {
                     continue;
                 };
-                let envelope = DispatchEnvelope::new(
-                    handle.adapter_id.clone(),
-                    handle.inverse_operation.clone(),
-                    handle.resource_ref.clone(),
-                    handle.payload.clone(),
+                let started = Instant::now();
+                say(
+                    progress.as_deref(),
+                    &format!(
+                        "step {}  undo   {} -> {}   {}",
+                        row.step_id,
+                        row.operation,
+                        inverse_name(&handle),
+                        handle.resource_ref
+                    ),
                 );
-                let dispatched = dispatch(
+                undo_one(
                     adapter,
                     log,
-                    envelope,
-                    handle.idempotency_token.clone(),
-                    None,
+                    progress.as_deref(),
+                    &mut undone,
+                    &row,
+                    handle,
+                    started,
                 )?;
-                dispatched.output?;
-                log.mark_compensated(&handle.handle_id).map_err(log_error)?;
-                undone.push(handle);
             }
         }
     }
@@ -271,6 +327,135 @@ where
         aborted,
         notice,
     })
+}
+
+/// Live unwind lines, beside the step log. `trace --follow` reads this file.
+pub fn unwind_progress_path(database: &Path, filament_id: FilamentId) -> PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!("unwind-{filament_id}.log"))
+}
+
+/// One phrase for `parcai filaments` after a walk, or while it is running.
+pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
+    if state == "UNWINDING" {
+        return "UNWINDING".into();
+    }
+    let Some(report) = report else {
+        return state.to_string();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(report) else {
+        return state.to_string();
+    };
+    if value.get("aborted").and_then(Value::as_bool) == Some(true) {
+        return format!("{state}  aborted");
+    }
+    if let Some(step) = value.get("halted_at").and_then(Value::as_u64) {
+        let notice = value.get("notice").and_then(Value::as_str).unwrap_or("");
+        if notice.contains("resolve") {
+            return format!("{state}  halted at step {step} (unknown)");
+        }
+        return format!("{state}  halted at step {step} (Pivot, no undo)");
+    }
+    if value.get("ok").and_then(Value::as_bool) == Some(false) {
+        return format!("{state}  unwind failed");
+    }
+    format!("{state}  undone")
+}
+
+fn undo_one<A>(
+    adapter: &A,
+    log: &mut ParcaiDb,
+    progress: Option<&Path>,
+    undone: &mut Vec<CompensationHandle>,
+    row: &crate::db::UnwindRow,
+    handle: CompensationHandle,
+    started: Instant,
+) -> Result<(), AdapterError>
+where
+    A: ResourceAdapter + ?Sized,
+{
+    let envelope = DispatchEnvelope::new(
+        handle.adapter_id.clone(),
+        handle.inverse_operation.clone(),
+        handle.resource_ref.clone(),
+        handle.payload.clone(),
+    );
+    let dispatched = match dispatch(
+        adapter,
+        log,
+        envelope,
+        handle.idempotency_token.clone(),
+        None,
+    ) {
+        Ok(dispatched) => dispatched,
+        Err(error) => {
+            say(
+                progress,
+                &format!(
+                    "step {}  error  {}ms",
+                    row.step_id,
+                    started.elapsed().as_millis()
+                ),
+            );
+            return Err(error);
+        }
+    };
+    if let Err(error) = dispatched.output {
+        say(
+            progress,
+            &format!(
+                "step {}  error  {}ms",
+                row.step_id,
+                started.elapsed().as_millis()
+            ),
+        );
+        return Err(error);
+    }
+    log.mark_compensated(&handle.handle_id).map_err(log_error)?;
+    say(
+        progress,
+        &format!(
+            "step {}  ok     {}ms",
+            row.step_id,
+            started.elapsed().as_millis()
+        ),
+    );
+    undone.push(handle);
+    Ok(())
+}
+
+fn say(path: Option<&Path>, line: &str) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+    }
+}
+
+fn place(row: &crate::db::UnwindRow) -> String {
+    row.handle
+        .as_ref()
+        .map(|handle| handle.resource_ref.clone())
+        .unwrap_or_else(|| row.operation.clone())
+}
+
+fn inverse_name(handle: &CompensationHandle) -> String {
+    if let Some(command) = handle.payload.get("cli_command").and_then(Value::as_str) {
+        if let Some(verb) = command
+            .split_whitespace()
+            .find(|word| !word.starts_with('-') && !matches!(*word, "aws" | "ec2" | "route53"))
+        {
+            return verb.to_string();
+        }
+    }
+    if handle.inverse_operation != handle.operation {
+        return handle.inverse_operation.clone();
+    }
+    handle.inverse_operation.clone()
 }
 
 enum Walk {
@@ -567,5 +752,26 @@ where
 fn log_error(error: DbError) -> AdapterError {
     AdapterError::CompensationNotRecorded {
         detail: error.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::unwind_outcome;
+
+    #[test]
+    fn filaments_outcome_names_a_running_walk_and_a_pivot_halt() {
+        // Owner 2026-11-13: `parcai filaments` is how a detached unwind is seen.
+        // Setup: the UNWINDING state, and a finished report that halted at a
+        // Pivot. Success: the running walk says UNWINDING, and the finished
+        // one names the step and that it has no undo.
+        assert_eq!(unwind_outcome("UNWINDING", None), "UNWINDING");
+        let report = r#"{"ok":true,"undone":[],"halted_at":3,"aborted":false,"notice":null}"#;
+        assert_eq!(
+            unwind_outcome("IDLE", Some(report)),
+            "IDLE  halted at step 3 (Pivot, no undo)"
+        );
+        let unknown = r#"{"ok":true,"halted_at":2,"aborted":false,"notice":"Run `parcai resolve abc 2 --committed`"}"#;
+        assert!(unwind_outcome("IDLE", Some(unknown)).contains("unknown"));
     }
 }
