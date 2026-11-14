@@ -1,7 +1,10 @@
-//! Line protocol between `parcai unwind` / `parcai sever` and `mcp-server`.
+//! Control messages between the `parcai` CLI and the runtime.
 //!
-//! The server owns the provider adapter. The CLI sends one JSON object and
-//! reads one JSON reply. `filaments` and `trace` do not use this socket.
+//! `parcai unwind` sends a JSON object on `parcai spin`'s control socket
+//! (`parcai-spin.sock`). Word commands (`stop`, `cast`, `sever`) share that
+//! socket. The older `parcai.sock` beside the step log remains for
+//! `mcp-server` until that binary is fully retired. `filaments` and `trace`
+//! do not use a socket.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};

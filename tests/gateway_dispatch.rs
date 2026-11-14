@@ -274,3 +274,94 @@ fn sever_on_the_spin_socket_refuses_later_calls_on_a_named_filament() {
     assert_eq!(reply["ok"], false, "{reply}");
     let _ = std::fs::remove_file(&db_path);
 }
+
+#[test]
+fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
+    // Owner 2026-11-11 / 2026-11-13: unwind moves onto parcai spin's control
+    // socket (mcp-server is being retired). Setup: one run-instances through
+    // the gateway, then a JSON `unwind` line on spin_control with --all /
+    // halt. Success: the reply is ok and names the inverse; the upstream saw
+    // a terminate-instances call_aws; the compensation is marked done; the
+    // filament is IDLE again.
+    let db_path = temp_db();
+    let _ = std::fs::remove_file(&db_path);
+    let mut proxy = Proxy::new();
+    proxy.learn(
+        0,
+        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+    );
+    proxy.set_credential(0, "mcp.example.com");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen_forward = Arc::clone(&seen);
+    let gateway = Gateway::new(
+        proxy,
+        Box::new(move |_downstream, message| {
+            let request: Value = serde_json::from_str(message).unwrap();
+            seen_forward.lock().unwrap().push(request.clone());
+            let command = request["params"]["arguments"]["cli_command"]
+                .as_str()
+                .unwrap_or("");
+            let body = if command.contains("terminate-instances") {
+                "{\"TerminatingInstances\":[{\"InstanceId\":\"i-9\"}]}"
+            } else {
+                "{\"Instances\":[{\"InstanceId\":\"i-9\"}]}"
+            };
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "content": [{"type": "text", "text": body}],
+                    "isError": false
+                }
+            })
+            .to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "call_aws",
+            "arguments": {
+                "cli_command": "aws ec2 run-instances --image-id ami-1 --instance-type t3.micro --count 1 --region us-east-1"
+            }
+        }
+    });
+    gateway.handle(&call.to_string(), Some("demo-run")).unwrap();
+    let filament_id = ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .filament_for_label("header:demo-run")
+        .unwrap()
+        .expect("filament for header label");
+
+    let stop = AtomicBool::new(false);
+    let line = json!({
+        "cmd": "unwind",
+        "filament_id": filament_id.to_string(),
+        "keep_step": Value::Null,
+        "pivots": "halt"
+    })
+    .to_string();
+    let reply: Value = serde_json::from_str(&spin_control(&line, &gateway, &stop)).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    let undone = reply["undone"].as_array().expect("undone list");
+    assert_eq!(undone.len(), 1, "{reply}");
+    assert_eq!(undone[0], "call_aws");
+
+    let forwarded = seen.lock().unwrap();
+    assert_eq!(forwarded.len(), 2, "{forwarded:?}");
+    let terminate = forwarded[1]["params"]["arguments"]["cli_command"]
+        .as_str()
+        .unwrap_or("");
+    assert!(
+        terminate.contains("terminate-instances") && terminate.contains("i-9"),
+        "{terminate}"
+    );
+
+    let log = ParcaiDb::open_readonly(&db_path).unwrap();
+    assert!(!log.is_unwinding(filament_id).unwrap());
+    let _ = std::fs::remove_file(&db_path);
+}

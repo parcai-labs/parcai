@@ -23,12 +23,14 @@ use serde_json::{json, Value};
 use crate::adapter::{AdapterError, DispatchEnvelope, ResourceAdapter};
 use crate::adapters::aws_cli::{self, CallClass};
 use crate::adapters::upstream::{UpstreamAdapter, UpstreamClient};
+use crate::control::{decode_control, encode_error, encode_report, ControlCommand};
 use crate::db::{ObservationInsert, ParcaiDb, PolicyOutcome, StepInsert};
 use crate::dispatch::dispatch;
 use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
 use crate::mcp::HEADER_LABEL;
+use crate::unwind::{unwind_filament, UnwindRequest};
 
 /// Stored label prefix for a W3C trace id (Debt-012: never the filament itself).
 const TRACE_LABEL: &str = "trace:";
@@ -87,6 +89,14 @@ impl Proxy {
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .unwrap_or("upstream")
+    }
+
+    /// Downstream index whose `credential_id` matches, if any.
+    pub fn downstream_for_credential(&self, credential_id: &str) -> Option<usize> {
+        self.credentials
+            .iter()
+            .position(|id| id == credential_id)
+            .or_else(|| (credential_id == "upstream" && self.credentials.is_empty()).then_some(0))
     }
 
     /// Decide a single JSON-RPC line from the harness.
@@ -997,9 +1007,74 @@ impl Gateway {
         Ok(true)
     }
 
+    /// Run an operator unwind through the upstream that owns the filament's
+    /// steps. Sync for now; background walk is the next MVP slice.
+    pub fn unwind(&self, filament_id: FilamentId, request: UnwindRequest) -> String {
+        let Some(database) = self.database.as_deref() else {
+            return encode_error("PARCAI_DB is not configured");
+        };
+        let mut log = match ParcaiDb::open(database) {
+            Ok(log) => log,
+            Err(error) => return encode_error(&error.to_string()),
+        };
+        match log.filament_exists(filament_id) {
+            Ok(true) => {}
+            Ok(false) => return encode_error(&format!("unknown filament {filament_id}")),
+            Err(error) => return encode_error(&error.to_string()),
+        }
+        let adapter_id = match unwind_adapter_id(&log, filament_id, &request) {
+            Ok(adapter_id) => adapter_id,
+            Err(error) => return encode_error(&error),
+        };
+        let Some(downstream) = self.proxy.downstream_for_credential(&adapter_id) else {
+            return encode_error(&format!(
+                "no upstream configured for credential {adapter_id}"
+            ));
+        };
+        let client = IndexedClient {
+            downstream,
+            forward: Arc::clone(&self.forward),
+        };
+        let adapter = UpstreamAdapter::new(adapter_id, &client);
+        match unwind_filament(&adapter, &mut log, filament_id, request) {
+            Ok(report) => encode_report(&report),
+            Err(error) => encode_error(&format!("{error:?}")),
+        }
+    }
+
     /// Close the downstream adapters. Waits for each to exit.
     pub fn close(&self) {
         drop(self.forward.lock().expect("forward").take());
+    }
+}
+
+/// Credential / adapter id for the walk. One upstream only in this slice.
+fn unwind_adapter_id(
+    log: &ParcaiDb,
+    filament_id: FilamentId,
+    request: &UnwindRequest,
+) -> Result<String, String> {
+    let rows = log
+        .unwind_rows(filament_id, request.keep_through)
+        .map_err(|error| error.to_string())?;
+    let mut ids = std::collections::BTreeSet::new();
+    for row in &rows {
+        if let Some(handle) = &row.handle {
+            ids.insert(handle.adapter_id.clone());
+        }
+    }
+    match ids.len() {
+        0 => log
+            .dump_steps()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .find(|step| step.filament_id == filament_id)
+            .map(|step| step.adapter_id)
+            .ok_or_else(|| format!("filament {filament_id} has no steps")),
+        1 => Ok(ids.into_iter().next().expect("one id")),
+        _ => Err(
+            "filament spans multiple upstreams; multi-upstream unwind is not supported yet".into(),
+        ),
     }
 }
 
@@ -1123,9 +1198,24 @@ fn with_scope(message: &str, scope: &Scope) -> String {
     request.to_string()
 }
 
-/// One line on the `parcai spin` control socket: `stop`, `cast`, or `sever <filament_id>`.
+/// One line on the `parcai spin` control socket: `stop`, `cast`,
+/// `sever <filament_id>`, or a JSON `unwind` object (same shape as the old
+/// `mcp-server` socket).
 pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String {
-    let mut words = line.split_whitespace();
+    let trimmed = line.trim();
+    if trimmed.starts_with('{') {
+        return match decode_control(trimmed) {
+            Ok(ControlCommand::Unwind {
+                filament_id,
+                request,
+            }) => gateway.unwind(filament_id, request),
+            Ok(ControlCommand::Sever { filament_id }) => {
+                spin_control(&format!("sever {filament_id}"), gateway, stop)
+            }
+            Err(error) => encode_error(&error),
+        };
+    }
+    let mut words = trimmed.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("stop"), None, None) => {
             stop.store(true, Ordering::SeqCst);
@@ -1154,7 +1244,7 @@ pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String 
             }
             Err(_) => json!({"ok": false, "error": "filament_id is not a runtime id"}).to_string(),
         },
-        _ => json!({"ok": false, "error": format!("unknown command {}", line.trim())}).to_string(),
+        _ => json!({"ok": false, "error": format!("unknown command {}", trimmed)}).to_string(),
     }
 }
 
@@ -1166,9 +1256,10 @@ pub fn spin_socket_path(database: &std::path::Path) -> std::path::PathBuf {
         .join("parcai-spin.sock")
 }
 
-/// `parcai spin`: bind 127.0.0.1, start the adapters, answer `stop` and
-/// `sever` on `socket`, serve until `stop`, then close the adapters after the
-/// last call in flight. Calls on a filament `database` marks `UNWINDING` are refused.
+/// `parcai spin`: bind 127.0.0.1, start the adapters, answer `stop`, `cast`,
+/// `sever`, and JSON `unwind` on `socket`, serve until `stop`, then close the
+/// adapters after the last call in flight. Calls on a filament `database`
+/// marks `UNWINDING` are refused.
 pub fn spin(
     port: u16,
     stop: Arc<AtomicBool>,

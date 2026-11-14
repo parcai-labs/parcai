@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::thread;
 
 use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome};
-use parcai::control::{ask, ControlCommand};
+use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::spin_socket_path;
 use parcai::{
@@ -402,7 +402,7 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
 }
 
 fn print_reply(database: &std::path::Path, command: &ControlCommand) -> ExitCode {
-    match ask(database, command) {
+    match ask_spin(database, &encode_control(command)) {
         Ok(reply) => {
             println!("{reply}");
             if reply.contains("\"ok\":false") {
@@ -411,8 +411,8 @@ fn print_reply(database: &std::path::Path, command: &ControlCommand) -> ExitCode
                 ExitCode::SUCCESS
             }
         }
-        Err(error) => {
-            eprintln!("{error}");
+        Err(_) => {
+            eprintln!("parcai spin is not running, so no tool calls are passing through Parcai. Start it with `parcai spin` if you need to unwind.");
             ExitCode::from(1)
         }
     }

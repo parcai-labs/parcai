@@ -28,7 +28,8 @@ pub use compensation::{
     IrreversibleCompensation,
 };
 pub use control::{
-    ask, encode_error, encode_report, encode_severed, listen, socket_path, ControlCommand,
+    ask, encode_control, encode_error, encode_report, encode_severed, listen, socket_path,
+    ControlCommand,
 };
 pub use db::{
     AbortOutcome, AttemptKind, DbError, DuplicateMatch, FilamentSummary, OperatorResolution,
