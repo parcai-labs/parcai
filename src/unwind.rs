@@ -145,7 +145,7 @@ where
 
 /// Take the walk lock, then commit `UNWINDING`. In that order, a filament
 /// that says `UNWINDING` with its lock free has no walk alive.
-fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<WalkLock, AdapterError> {
+pub(crate) fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<WalkLock, AdapterError> {
     let already = || AdapterError::CompensationNotRecorded {
         detail: format!("filament {filament_id} is already UNWINDING"),
     };
@@ -160,7 +160,7 @@ fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<WalkLock, AdapterErr
 }
 
 /// The lock is released when this returns, after the filament file is updated.
-fn walk<A>(
+pub(crate) fn walk<A>(
     adapter: &A,
     log: &mut ParcaiDb,
     filament_id: FilamentId,

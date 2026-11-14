@@ -347,8 +347,13 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
     .to_string();
     let reply: Value = serde_json::from_str(&spin_control(&line, &gateway, &stop)).unwrap();
     assert_eq!(reply["ok"], true, "{reply}");
-    let undone = reply["undone"].as_array().expect("undone list");
-    assert_eq!(undone.len(), 1, "{reply}");
+    assert_eq!(reply["started"], true, "{reply}");
+
+    let report_path = parcai::proxy::unwind_report_path(&db_path, filament_id);
+    let report = wait_for_report(&report_path);
+    assert_eq!(report["ok"], true, "{report}");
+    let undone = report["undone"].as_array().expect("undone list");
+    assert_eq!(undone.len(), 1, "{report}");
     assert_eq!(undone[0], "call_aws");
 
     let forwarded = seen.lock().unwrap();
@@ -364,4 +369,15 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
     let log = ParcaiDb::open_readonly(&db_path).unwrap();
     assert!(!log.is_unwinding(filament_id).unwrap());
     let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&report_path);
+}
+
+fn wait_for_report(path: &std::path::Path) -> Value {
+    for _ in 0..100 {
+        if let Ok(text) = std::fs::read_to_string(path) {
+            return serde_json::from_str(&text).unwrap_or_else(|_| json!({"raw": text}));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("unwind report was not written at {}", path.display());
 }

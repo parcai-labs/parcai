@@ -8,11 +8,12 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome};
 use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
-use parcai::proxy::spin_socket_path;
+use parcai::proxy::{spin_socket_path, unwind_report_path};
 use parcai::{
     confirmed, plan_unwind, AbortOutcome, CliCommand, OperatorResolution, ParcaiDb, StepId,
 };
@@ -54,6 +55,7 @@ fn main() -> ExitCode {
             filament_id,
             keep_step,
             pivots,
+            detach,
         } => {
             let Ok(filament_id) = FilamentId::parse(&filament_id) else {
                 eprintln!("filament_id is not a runtime id");
@@ -85,13 +87,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
             println!();
-            print_reply(
-                &database,
-                &ControlCommand::Unwind {
-                    filament_id,
-                    request: plan.request,
-                },
-            )
+            send_unwind(&database, &filament_id.to_string(), plan.request, detach)
         }
         CliCommand::AbortUnwind { filament_id } => abort_unwind(&database, &filament_id),
         CliCommand::Sever { filament_id, now } => {
@@ -401,19 +397,105 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn print_reply(database: &std::path::Path, command: &ControlCommand) -> ExitCode {
-    match ask_spin(database, &encode_control(command)) {
-        Ok(reply) => {
-            println!("{reply}");
-            if reply.contains("\"ok\":false") {
+fn send_unwind(
+    database: &std::path::Path,
+    filament_id: &str,
+    request: parcai::UnwindRequest,
+    detach: bool,
+) -> ExitCode {
+    let Ok(id) = FilamentId::parse(filament_id) else {
+        eprintln!("filament_id is not a runtime id");
+        return ExitCode::from(2);
+    };
+    let reply = match ask_spin(
+        database,
+        &encode_control(&ControlCommand::Unwind {
+            filament_id: id,
+            request,
+        }),
+    ) {
+        Ok(reply) => reply,
+        Err(_) => {
+            eprintln!("parcai spin is not running, so no tool calls are passing through Parcai. Start it with `parcai spin` if you need to unwind.");
+            return ExitCode::from(1);
+        }
+    };
+    if reply.contains("\"ok\":false") {
+        println!("{reply}");
+        return ExitCode::from(1);
+    }
+    if !reply.contains("\"started\":true") {
+        println!("{reply}");
+        return ExitCode::SUCCESS;
+    }
+    if detach {
+        println!(
+            "Unwind is running in parcai spin. Stop it with `parcai unwind {filament_id} --abort`."
+        );
+        return ExitCode::SUCCESS;
+    }
+    wait_for_unwind(database, filament_id)
+}
+
+/// Wait until the background walk writes its report. Ctrl-C aborts the walk.
+/// A line `d` or `detach` returns and leaves the walk running.
+fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
+    println!("Ctrl-C aborts the unwind. Type d and press Enter to leave it running.");
+    let _ = io::stdout().flush();
+    let leave = Arc::new(AtomicBool::new(false));
+    let abort = Arc::new(AtomicBool::new(false));
+    let leave_stdin = Arc::clone(&leave);
+    thread::spawn(move || {
+        let stdin = io::stdin();
+        let mut line = String::new();
+        while let Ok(n) = stdin.read_line(&mut line) {
+            if n == 0 {
+                break;
+            }
+            let word = line.trim();
+            if word == "d" || word == "detach" {
+                leave_stdin.store(true, Ordering::SeqCst);
+                break;
+            }
+            line.clear();
+        }
+    });
+    let abort_signal = Arc::clone(&abort);
+    thread::spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return;
+        };
+        runtime.block_on(async {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                abort_signal.store(true, Ordering::SeqCst);
+            }
+        });
+    });
+    let Ok(id) = FilamentId::parse(filament_id) else {
+        return ExitCode::from(2);
+    };
+    let report_path = unwind_report_path(database, id);
+    loop {
+        if leave.load(Ordering::SeqCst) {
+            println!(
+                "Left the unwind running. Stop it with `parcai unwind {filament_id} --abort`."
+            );
+            return ExitCode::SUCCESS;
+        }
+        if abort.load(Ordering::SeqCst) {
+            return abort_unwind(database, filament_id);
+        }
+        if let Ok(text) = std::fs::read_to_string(&report_path) {
+            println!("{text}");
+            return if text.contains("\"ok\":false") {
                 ExitCode::from(1)
             } else {
                 ExitCode::SUCCESS
-            }
+            };
         }
-        Err(_) => {
-            eprintln!("parcai spin is not running, so no tool calls are passing through Parcai. Start it with `parcai spin` if you need to unwind.");
-            ExitCode::from(1)
-        }
+        thread::sleep(Duration::from_millis(50));
     }
 }

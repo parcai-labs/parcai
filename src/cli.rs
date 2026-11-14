@@ -25,6 +25,8 @@ pub enum CliCommand {
         /// first Pivot. Steps after a named step are unwound.
         keep_step: Option<u64>,
         pivots: PivotPass,
+        /// Return once the walk has started. The walk keeps running in `parcai spin`.
+        detach: bool,
     },
     /// Stop a running unwind after the step in flight.
     AbortUnwind {
@@ -279,9 +281,9 @@ Commands:
   cast                                       Start a new filament for calls without X-Parcai-Filament.
   filaments                                  List filaments and their undo counts (alias: fila).
   trace <filament_id>                        List every step of one filament.
-  unwind <filament_id> <step> [--force]      Undo the steps after <step>, newest first.
-  unwind <filament_id> --all [--force]       Undo the whole filament, newest first.
-  unwind <filament_id> --force-all           Same as --all --force: pass every Pivot.
+  unwind <filament_id> <step> [--force] [--detach]  Undo the steps after <step>, newest first.
+  unwind <filament_id> --all [--force] [--detach]   Undo the whole filament, newest first.
+  unwind <filament_id> --force-all [--detach]       Same as --all --force: pass every Pivot.
   unwind <filament_id> --abort               Stop a running unwind after the current step.
   sever <filament_id> [--now]               Refuse further tool calls. Undoes nothing.
   resolve <filament_id> <step> --committed   Mark an Unknown step COMMITTED. --failed marks it FAILED.
@@ -358,14 +360,18 @@ Example:
 ";
 
 const UNWIND: &str = "\
-Usage: parcai unwind <filament_id> <step> [--force]
-       parcai unwind <filament_id> --all [--force]
-       parcai unwind <filament_id> --force-all
+Usage: parcai unwind <filament_id> <step> [--force] [--detach]
+       parcai unwind <filament_id> --all [--force] [--detach]
+       parcai unwind <filament_id> --force-all [--detach]
        parcai unwind <filament_id> --abort
 
 Undoes committed steps newest first. Name the last step to keep, or pass --all
 for the whole filament; one of the two is required. Before anything is sent,
-parcai prints the steps it will undo and waits for `y`.
+parcai prints the steps it will undo and waits for `y`. The walk then runs
+inside `parcai spin`. This command waits until it finishes. Ctrl-C aborts it
+(the undo in flight finishes first). Type `d` and press Enter to leave it
+running. `--detach` returns as soon as the walk has started; stop that walk
+with `--abort`.
 
 A Pivot is a step with no undo; it is never undone. The walk stops at the first
 Pivot it meets after undoing at least one step. Pivots it meets before that are
@@ -378,6 +384,7 @@ continues past the Pivot it last stopped at, one Pivot at a time.
   --force      Do not stop at Pivots: undo every step in range that has an
                undo, and leave each Pivot as it is.
   --force-all  The same as --all --force.
+  --detach     Return as soon as the walk has started. It keeps running.
   --abort      Stop an unwind that is running. The undo in flight finishes
                and is recorded; no further step is undone. Takes no step or
                other flag. If the filament says UNWINDING but no walk is
@@ -451,11 +458,13 @@ fn parse_unwind<'a>(
     let mut all = false;
     let mut force = false;
     let mut force_all = false;
+    let mut detach = false;
     for token in rest {
         let seen = match token {
             "--all" => std::mem::replace(&mut all, true),
             "--force" => std::mem::replace(&mut force, true),
             "--force-all" => std::mem::replace(&mut force_all, true),
+            "--detach" => std::mem::replace(&mut detach, true),
             flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
             _ => {
                 if keep_step.is_some() {
@@ -500,6 +509,7 @@ fn parse_unwind<'a>(
             } else {
                 PivotPass::Halt
             },
+            detach,
         }),
     }
 }
@@ -522,6 +532,7 @@ mod tests {
                 filament_id: "run-1".into(),
                 keep_step: Some(2),
                 pivots: PivotPass::Halt,
+                detach: false,
             }
         );
         assert!(parse_cli(&args("unwind run-1 0"))
@@ -566,6 +577,7 @@ mod tests {
                 filament_id: "run-1".into(),
                 keep_step,
                 pivots,
+                detach: false,
             })
         };
         assert_eq!(
@@ -588,6 +600,16 @@ mod tests {
             parse_cli(&args("unwind run-1 --all --force")),
             unwind(None, PivotPass::ForceAll)
         );
+        assert_eq!(
+            parse_cli(&args("unwind run-1 --all --detach")),
+            Ok(CliCommand::Unwind {
+                filament_id: "run-1".into(),
+                keep_step: None,
+                pivots: PivotPass::Halt,
+                detach: true,
+            })
+        );
+        assert!(parse_cli(&args("unwind run-1 --abort --detach")).is_err());
         let bare = parse_cli(&args("unwind run-1")).unwrap_err();
         assert!(bare.contains("--all"), "{bare}");
         let step_force_all = parse_cli(&args("unwind run-1 3 --force-all")).unwrap_err();

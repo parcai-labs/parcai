@@ -30,7 +30,7 @@ use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
 use crate::mcp::HEADER_LABEL;
-use crate::unwind::{unwind_filament, UnwindRequest};
+use crate::unwind::{begin, walk, UnwindRequest};
 
 /// Stored label prefix for a W3C trace id (Debt-012: never the filament itself).
 const TRACE_LABEL: &str = "trace:";
@@ -1007,13 +1007,14 @@ impl Gateway {
         Ok(true)
     }
 
-    /// Run an operator unwind through the upstream that owns the filament's
-    /// steps. Sync for now; background walk is the next MVP slice.
+    /// Start an operator unwind on a background thread. The reply is
+    /// `started: true` once the filament is `UNWINDING`. The finished report
+    /// is written beside the step log for the CLI to read.
     pub fn unwind(&self, filament_id: FilamentId, request: UnwindRequest) -> String {
         let Some(database) = self.database.as_deref() else {
             return encode_error("PARCAI_DB is not configured");
         };
-        let mut log = match ParcaiDb::open(database) {
+        let log = match ParcaiDb::open(database) {
             Ok(log) => log,
             Err(error) => return encode_error(&error.to_string()),
         };
@@ -1031,15 +1032,35 @@ impl Gateway {
                 "no upstream configured for credential {adapter_id}"
             ));
         };
-        let client = IndexedClient {
-            downstream,
-            forward: Arc::clone(&self.forward),
+        let report_path = unwind_report_path(database, filament_id);
+        let _ = std::fs::remove_file(&report_path);
+        let lock = match begin(&log, filament_id) {
+            Ok(lock) => lock,
+            Err(error) => return encode_error(&format!("{error:?}")),
         };
-        let adapter = UpstreamAdapter::new(adapter_id, &client);
-        match unwind_filament(&adapter, &mut log, filament_id, request) {
-            Ok(report) => encode_report(&report),
-            Err(error) => encode_error(&format!("{error:?}")),
-        }
+        let db_path = database.to_path_buf();
+        let forward = Arc::clone(&self.forward);
+        thread::spawn(move || {
+            let client = IndexedClient {
+                downstream,
+                forward,
+            };
+            let adapter = UpstreamAdapter::new(adapter_id, &client);
+            let mut walked = match ParcaiDb::open(&db_path) {
+                Ok(log) => log,
+                Err(error) => {
+                    let _ = std::fs::write(&report_path, encode_error(&error.to_string()));
+                    drop(lock);
+                    return;
+                }
+            };
+            let text = match walk(&adapter, &mut walked, filament_id, request, lock) {
+                Ok(report) => encode_report(&report),
+                Err(error) => encode_error(&format!("{error:?}")),
+            };
+            let _ = std::fs::write(&report_path, text);
+        });
+        json!({"ok": true, "started": true, "filament_id": filament_id.to_string()}).to_string()
     }
 
     /// Close the downstream adapters. Waits for each to exit.
@@ -1254,6 +1275,17 @@ pub fn spin_socket_path(database: &std::path::Path) -> std::path::PathBuf {
         .parent()
         .unwrap_or_else(|| std::path::Path::new("."))
         .join("parcai-spin.sock")
+}
+
+/// Where a background unwind writes its JSON report when the walk finishes.
+pub fn unwind_report_path(
+    database: &std::path::Path,
+    filament_id: FilamentId,
+) -> std::path::PathBuf {
+    database
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join(format!("unwind-{filament_id}.json"))
 }
 
 /// `parcai spin`: bind 127.0.0.1, start the adapters, answer `stop`, `cast`,

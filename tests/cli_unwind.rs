@@ -79,11 +79,11 @@ fn seed_undoable_step(database: &std::path::Path) -> FilamentId {
 
 #[test]
 fn unwind_sends_json_to_parcai_spin() {
-    // Owner 2026-11-13: unwind requires parcai spin, same as sever. Setup: a
-    // filament with one undoable step in PARCAI_DB, a stand-in spin socket
-    // that answers an unwind JSON line with ok, and the operator types `y`.
-    // Success: exit 0, spin received a JSON cmd=unwind for that filament, and
-    // stdout shows spin's reply.
+    // Owner 2026-11-13: unwind requires parcai spin, same as sever. `--detach`
+    // returns once the walk has started. Setup: a filament with one undoable
+    // step, a stand-in spin socket that answers `started`, and the operator
+    // types `y`. Success: exit 0, spin received JSON cmd=unwind, and stdout
+    // says the unwind is running.
     let dir = temp_dir();
     let database = dir.join("parcai.db");
     let filament_id = seed_undoable_step(&database);
@@ -94,16 +94,12 @@ fn unwind_sends_json_to_parcai_spin() {
         let mut line = String::new();
         BufReader::new(&stream).read_line(&mut line).unwrap();
         let mut writer = &stream;
-        writeln!(
-            writer,
-            "{{\"ok\":true,\"undone\":[\"call_aws\"],\"halted_at\":null,\"aborted\":false,\"notice\":null}}"
-        )
-        .unwrap();
+        writeln!(writer, "{{\"ok\":true,\"started\":true}}").unwrap();
         line.trim().to_string()
     });
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_parcai"))
-        .args(["unwind", &filament_id.to_string(), "--all"])
+        .args(["unwind", &filament_id.to_string(), "--all", "--detach"])
         .env("PARCAI_DB", &database)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -119,7 +115,10 @@ fn unwind_sends_json_to_parcai_spin() {
         output.status.success(),
         "stdout: {stdout}\nstderr: {stderr}"
     );
-    assert!(stdout.contains("\"undone\""), "{stdout}");
+    assert!(
+        stdout.contains("Unwind is running in parcai spin"),
+        "{stdout}"
+    );
     let sent: serde_json::Value = serde_json::from_str(&spin.join().unwrap()).unwrap();
     assert_eq!(sent["cmd"], "unwind");
     assert_eq!(sent["filament_id"], filament_id.to_string());
@@ -154,5 +153,115 @@ fn unwind_without_parcai_spin_says_spin_is_not_running() {
         stderr.contains("parcai spin is not running") && stderr.contains("unwind"),
         "{stderr}"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn typing_d_leaves_a_running_unwind() {
+    // Owner 2026-11-13: while the CLI waits, `d` returns the shell and the
+    // walk keeps going. Setup: the filament is already UNWINDING, a stand-in
+    // spin answers `started`, and stdin is `y` then `d`. Success: exit 0 and
+    // stdout says the unwind was left running.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    ParcaiDb::open(&database)
+        .unwrap()
+        .begin_unwind(filament_id)
+        .unwrap();
+    let listener = UnixListener::bind(spin_socket_path(&database)).unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        writeln!(&stream, "{{\"ok\":true,\"started\":true}}").unwrap();
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["unwind", &filament_id.to_string(), "--all"])
+        .env("PARCAI_DB", &database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"y\nd\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains("Left the unwind running"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_c_while_waiting_requests_abort() {
+    // Owner 2026-11-13: Ctrl-C aborts the walk, same as --abort. Setup: the
+    // filament is UNWINDING and this test holds its walk lock, so the abort
+    // is recorded rather than treated as a dead walk. A stand-in spin answers
+    // `started`. Success: after SIGINT, stdout says the abort was requested.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    let log = ParcaiDb::open(&database).unwrap();
+    let _lock = log.lock_walk(filament_id).unwrap().expect("walk lock");
+    log.begin_unwind(filament_id).unwrap();
+    let listener = UnixListener::bind(spin_socket_path(&database)).unwrap();
+    thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(&stream).read_line(&mut line).unwrap();
+        writeln!(&stream, "{{\"ok\":true,\"started\":true}}").unwrap();
+    });
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["unwind", &filament_id.to_string(), "--all"])
+        .env("PARCAI_DB", &database)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"y\n").unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut collected = String::new();
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if collected.contains("Ctrl-C aborts") {
+            break;
+        }
+    }
+    assert!(
+        collected.contains("Ctrl-C aborts"),
+        "never started waiting: {collected}"
+    );
+    let status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        collected.push_str(&line);
+        if collected.contains("Abort requested") {
+            break;
+        }
+    }
+    let finished = child.wait().unwrap();
+    assert!(finished.success(), "{collected}");
+    assert!(collected.contains("Abort requested"), "{collected}");
+    drop(stdin);
     let _ = std::fs::remove_dir_all(&dir);
 }
