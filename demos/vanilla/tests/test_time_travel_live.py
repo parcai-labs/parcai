@@ -24,11 +24,16 @@ def test_baseline_rewind_to_step_1_leaves_the_first_instance():
     assert keep_through_step(history[index]) == 0
 
 
-def test_studio_replay_does_not_ask_the_runtime_to_rewind(monkeypatch):
-    # A human fork in Studio re-enters the node. The graph does not call a
-    # rewind tool. Success: the second provision is the next call, and the
-    # first instance was not undone by the runtime.
+def test_reentering_provision_sends_another_call_aws(monkeypatch):
+    # The kernel phase talks to parcai with call_aws (owner 2026-11-17).
+    # Re-entering provision is another write. The operator unwinds with
+    # `parcai unwind`. Setup: the AWS names the live demo reads, and a
+    # stand-in that records each call. Success: run-instances, then a Route
+    # 53 CREATE of that address, then run-instances for t3.large.
     monkeypatch.setenv("AWS_ZONE_NAME", "example.com")
+    monkeypatch.setenv("AWS_REGION", "us-east-2")
+    monkeypatch.setenv("AWS_AMI", "ami-1")
+    monkeypatch.setenv("AWS_HOSTED_ZONE_ID", "Z1")
     cloud = McpCloud.__new__(McpCloud)
     cloud._next_id = 1
     cloud.seen_ec2 = []
@@ -39,9 +44,11 @@ def test_studio_replay_does_not_ask_the_runtime_to_rewind(monkeypatch):
 
     def fake_tool(name, arguments):
         calls.append((name, arguments))
-        if name == "provision_aws_ec2":
-            return {"id": f"i-{len(calls)}", "private_ip": "10.0.0.5"}
-        return {"id": "runtime-i.example.com"}
+        command = arguments.get("cli_command", "")
+        if "run-instances" in command:
+            n = sum(1 for _, args in calls if "run-instances" in args.get("cli_command", ""))
+            return {"Instances": [{"InstanceId": f"i-{n}", "PrivateIpAddress": "10.0.0.5"}]}
+        return {"ChangeInfo": {"Id": "/change/C1"}}
 
     cloud._tool = fake_tool
     from vanilla_demo.time_travel_live import ReplayGuard
@@ -50,9 +57,14 @@ def test_studio_replay_does_not_ask_the_runtime_to_rewind(monkeypatch):
     instance_id, private_ip = cloud.provision("t3.micro")
     cloud.create_dns(instance_id, private_ip)
     cloud.provision("t3.large")
-    assert calls[1][1]["value"] == "10.0.0.5"
-    assert all(name != "system_rewind_step" for name, _arguments in calls)
-    assert calls[2][0] == "provision_aws_ec2"
+    dns = calls[1][1]["cli_command"]
+    assert calls[0][0] == "call_aws"
+    assert "run-instances" in calls[0][1]["cli_command"]
+    assert "10.0.0.5" in dns
+    assert "CREATE" in dns
+    assert "UPSERT" not in dns
+    assert calls[2][0] == "call_aws"
+    assert "t3.large" in calls[2][1]["cli_command"]
 
 
 def test_mcp_cloud_posts_to_a_running_parcai_and_does_not_own_it(monkeypatch):
@@ -68,7 +80,9 @@ def test_mcp_cloud_posts_to_a_running_parcai_and_does_not_own_it(monkeypatch):
             seen.append((self.path, self.headers.get("X-Parcai-Filament"), body["method"]))
             result = {}
             if body["method"] == "tools/call":
-                text = json.dumps({"id": "i-1", "private_ip": "10.0.0.9"})
+                text = json.dumps(
+                    {"Instances": [{"InstanceId": "i-1", "PrivateIpAddress": "10.0.0.9"}]}
+                )
                 result = {"content": [{"type": "text", "text": text}]}
             payload = json.dumps({"jsonrpc": "2.0", "id": body["id"], "result": result}).encode()
             self.send_response(200)
@@ -86,6 +100,8 @@ def test_mcp_cloud_posts_to_a_running_parcai_and_does_not_own_it(monkeypatch):
     try:
         monkeypatch.setenv("PARCAI_URL", f"http://127.0.0.1:{server.server_port}/mcp")
         monkeypatch.setenv("PARCAI_FILAMENT", "deploy-1")
+        monkeypatch.setenv("AWS_REGION", "us-east-2")
+        monkeypatch.setenv("AWS_AMI", "ami-1")
         cloud = McpCloud()
         assert cloud.provision("t3.micro") == ("i-1", "10.0.0.9")
         cloud.close()

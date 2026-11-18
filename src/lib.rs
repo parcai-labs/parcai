@@ -12,7 +12,6 @@ pub mod control;
 pub mod db;
 pub mod dispatch;
 pub mod hashing;
-pub mod mcp;
 pub mod proxy;
 pub mod unwind;
 
@@ -28,8 +27,7 @@ pub use compensation::{
     IrreversibleCompensation,
 };
 pub use control::{
-    ask, encode_control, encode_error, encode_report, encode_severed, listen, socket_path,
-    ControlCommand,
+    encode_control, encode_error, encode_report, encode_severed, listen, ControlCommand,
 };
 pub use db::{
     AbortOutcome, AttemptKind, DbError, DuplicateMatch, FilamentSummary, OperatorResolution,

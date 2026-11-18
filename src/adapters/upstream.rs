@@ -261,7 +261,22 @@ fn provider_body(adapter_id: &str, result: &Value) -> Result<Value, AdapterError
     if text.is_empty() {
         return Ok(json!({}));
     }
-    serde_json::from_str(text).or_else(|_| Ok(json!({"text": text})))
+    Ok(unwrap_response_json(
+        serde_json::from_str(text).unwrap_or_else(|_| json!({"text": text})),
+    ))
+}
+
+/// The AWS API MCP server returns the service body as a JSON string at
+/// `response.json`. Other tools return their body at the top level.
+fn unwrap_response_json(value: Value) -> Value {
+    let Some(raw) = value.pointer("/response/json") else {
+        return value;
+    };
+    match raw {
+        Value::String(text) => serde_json::from_str(text).unwrap_or(value),
+        Value::Object(_) | Value::Array(_) => raw.clone(),
+        _ => value,
+    }
 }
 
 fn has_instances(state: &Value) -> bool {

@@ -2,10 +2,22 @@
 //! hosted MCP servers to call over HTTPS (owner 2026-11-09). A hosted entry
 //! names where its key comes from, never the key itself.
 
-use parcai::proxy::{authorization, keychain_error, parse_upstreams, KeySource, Upstream};
+use parcai::proxy::{
+    authorization, keychain_error, parse_upstreams, upstreams_from, KeySource, Upstream,
+};
 
 fn no_keychain(name: &str) -> Result<String, String> {
     Err(format!("no keychain in this test ({name})"))
+}
+
+#[test]
+fn an_unset_upstream_list_names_the_variable_and_starts_nothing() {
+    // Owner 2026-11-17: the mcp-server binary is gone, so spin has no default
+    // child process. Setup: an empty PARCAI_UPSTREAMS value. Success: the
+    // error names that variable and does not invent a server path.
+    let error = upstreams_from("").unwrap_err();
+    assert!(error.contains("PARCAI_UPSTREAMS"), "{error}");
+    assert!(!error.contains("mcp-server"), "{error}");
 }
 
 #[test]

@@ -309,7 +309,6 @@ Environment:
   PARCAI_UPSTREAMS    Upstream MCP servers, separated by \";;\": a command to start, or an https URL
                       with bearer_env=NAME or header_env=NAME naming the variable that holds its key,
                       or bearer_keychain=NAME or header_keychain=NAME for OS keychain entry parcai/NAME.
-                      Default: mcp-server beside parcai.
 
 Examples:
   PARCAI_DB=./parcai.db parcai spin --port 9000

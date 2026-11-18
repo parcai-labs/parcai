@@ -3,9 +3,10 @@
 Phase 1 (baseline) calls AWS from Python. You rewind with LangGraph. The
 runtime is not called, so the first instance and DNS record stay.
 
-Phase 2 (kernel) sends the same tools to a running `parcai spin`. A LangGraph
-rewind still leaves those resources. The operator removes them with
-`parcai unwind`.
+Phase 2 (kernel) sends `call_aws` to a running `parcai spin`. Before spin,
+set PARCAI_UPSTREAMS to the self-hosted AWS API MCP server
+(`awslabs.aws-api-mcp-server`). A LangGraph rewind still leaves those
+resources. The operator removes them with `parcai unwind`.
 
     python -m vanilla_demo.time_travel_live --phase baseline
     parcai spin                      # terminal 1, stays in the foreground
@@ -211,13 +212,32 @@ class BotoCloud:
         return lines or ["no external resources yet"]
 
 
+def _aws_api(payload: dict) -> dict:
+    """The EC2 or Route 53 body inside a call_aws result.
+
+    Parcai forwards the API JSON. The AWS API MCP server also nests that JSON
+    as a string at response.json.
+    """
+    response = payload.get("response")
+    if isinstance(response, dict) and "json" in response:
+        raw = response["json"]
+        if isinstance(raw, str):
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                return parsed
+        if isinstance(raw, dict):
+            return raw
+    return payload
+
+
 class McpCloud:
-    """Phase 2 tools, sent to a running `parcai spin`. The graph does not start,
-    stop, or unwind parcai.
+    """Phase 2, sent to a running `parcai spin` as `call_aws`. The graph does
+    not start, stop, or unwind parcai.
 
     PARCAI_URL defaults to http://127.0.0.1:8080/mcp. PARCAI_FILAMENT, when
     set, is sent as X-Parcai-Filament; otherwise parcai uses its anonymous
-    filament.
+    filament. The EC2 command uses AWS_REGION, AWS_AMI, and AWS_SUBNET_ID.
+    The DNS command is a Route 53 CREATE, which the bundled spec can delete.
     """
 
     def __init__(self, url: str | None = None):
@@ -264,10 +284,35 @@ class McpCloud:
         return json.loads(text)
 
     def provision(self, instance_type: str) -> tuple[str, str]:
+        import os
+        import shlex
+
         self.guard.before(0)
-        created = self._tool("provision_aws_ec2", {"instance_type": instance_type})
-        instance_id = created["id"]
-        private_ip = created["private_ip"]
+        words = [
+            "aws",
+            "ec2",
+            "run-instances",
+            "--image-id",
+            os.environ["AWS_AMI"],
+            "--instance-type",
+            instance_type,
+            "--count",
+            "1",
+            "--region",
+            os.environ["AWS_REGION"],
+        ]
+        subnet = os.environ.get("AWS_SUBNET_ID")
+        if subnet:
+            words.extend(["--subnet-id", subnet])
+        created = _aws_api(self._tool("call_aws", {"cli_command": shlex.join(words)}))
+        instances = created.get("Instances")
+        if not isinstance(instances, list) or not instances:
+            raise RuntimeError(f"run-instances returned no instance: {created}")
+        instance = instances[0]
+        instance_id = instance.get("InstanceId")
+        private_ip = instance.get("PrivateIpAddress")
+        if not isinstance(instance_id, str) or not isinstance(private_ip, str) or not private_ip:
+            raise RuntimeError(f"run-instances reply is missing the instance: {created}")
         self.seen_ec2.append(
             {"id": instance_id, "instance_type": instance_type, "private_ip": private_ip}
         )
@@ -276,17 +321,40 @@ class McpCloud:
 
     def create_dns(self, instance_id: str, private_ip: str) -> str:
         import os
+        import shlex
 
         self.guard.before(1)
         zone = os.environ["AWS_ZONE_NAME"].rstrip(".")
         name = f"runtime-{instance_id}.{zone}"
-        record_id = self._tool(
-            "create_dns_record",
-            {"name": name, "type": "A", "value": private_ip},
-        )["id"]
-        self.seen_dns.append({"id": record_id, "instance_id": instance_id, "value": private_ip})
+        batch = json.dumps(
+            {
+                "Changes": [
+                    {
+                        "Action": "CREATE",
+                        "ResourceRecordSet": {
+                            "Name": f"{name}.",
+                            "Type": "A",
+                            "TTL": 60,
+                            "ResourceRecords": [{"Value": private_ip}],
+                        },
+                    }
+                ]
+            },
+            separators=(",", ":"),
+        )
+        words = [
+            "aws",
+            "route53",
+            "change-resource-record-sets",
+            "--hosted-zone-id",
+            os.environ["AWS_HOSTED_ZONE_ID"],
+            "--change-batch",
+            batch,
+        ]
+        _aws_api(self._tool("call_aws", {"cli_command": shlex.join(words)}))
+        self.seen_dns.append({"id": name, "instance_id": instance_id, "value": private_ip})
         self.guard.complete(2)
-        return record_id
+        return name
 
     def notify(self, text: str) -> None:
         return None

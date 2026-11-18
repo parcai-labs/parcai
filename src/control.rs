@@ -1,10 +1,8 @@
-//! Control messages between the `parcai` CLI and the runtime.
+//! Control messages between the `parcai` CLI and `parcai spin`.
 //!
 //! `parcai unwind` sends a JSON object on `parcai spin`'s control socket
 //! (`parcai-spin.sock`). Word commands (`stop`, `cast`, `sever`) share that
-//! socket. The older `parcai.sock` beside the step log remains for
-//! `mcp-server` until that binary is fully retired. `filaments` and `trace`
-//! do not use a socket.
+//! socket. `filaments` and `trace` do not use a socket.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
@@ -14,14 +12,6 @@ use serde_json::{json, Value};
 
 use crate::hashing::{FilamentId, StepId};
 use crate::unwind::{PivotPass, UnwindReport, UnwindRequest};
-
-/// Socket file next to the step log. `mcp-server` listens here.
-pub fn socket_path(database: &Path) -> PathBuf {
-    database
-        .parent()
-        .unwrap_or_else(|| Path::new("."))
-        .join("parcai.sock")
-}
 
 /// What the CLI asks the runtime to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,19 +132,6 @@ where
         let reply = handler(line);
         let _ = writeln!(stream, "{reply}");
     }
-}
-
-/// Send one command to a running `mcp-server` and return its reply line.
-pub fn ask(database: &Path, command: &ControlCommand) -> Result<String, String> {
-    let path = socket_path(database);
-    let mut stream = std::os::unix::net::UnixStream::connect(&path)
-        .map_err(|_| format!("runtime is not listening at {}", path.display()))?;
-    writeln!(stream, "{}", encode_control(command)).map_err(|error| error.to_string())?;
-    let mut reply = String::new();
-    BufReader::new(stream)
-        .read_line(&mut reply)
-        .map_err(|error| error.to_string())?;
-    Ok(reply.trim().to_string())
 }
 
 /// Run `handler` on a background thread and return once the socket file exists.

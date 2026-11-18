@@ -10,10 +10,6 @@ name = "parcai"
 path = "src/lib.rs"
 
 [[bin]]
-name = "mcp-server"
-path = "src/bin/mcp_server.rs"
-
-[[bin]]
 name = "parcai"
 path = "src/bin/parcai.rs"
 

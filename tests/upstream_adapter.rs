@@ -81,6 +81,46 @@ fn call_aws_run_instances_goes_through_dispatch_with_token_probe_and_terminate()
 }
 
 #[test]
+fn a_wrapped_call_aws_response_still_names_the_instance_to_terminate() {
+    // The self-hosted AWS API MCP server puts the EC2 body in response.json
+    // as a string (checked 2026-11-07). Setup: one run-instances whose tool
+    // result uses that envelope. Success: dispatch's output is the EC2 body,
+    // and the undo terminates the instance it names.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"response\":{\"json\":\"{\\\"Instances\\\":[{\\\"InstanceId\\\":\\\"i-9\\\"}]}\"}}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let envelope = DispatchEnvelope::new(
+        "mcp.example",
+        "call_aws",
+        "aws:us-west-2:ec2",
+        run_instances(),
+    );
+    let dispatched = dispatch(&adapter, &mut log, envelope, "tok-wrap", None).unwrap();
+    let output = dispatched.output.expect("run-instances applied");
+    assert_eq!(output["Instances"][0]["InstanceId"], "i-9");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!("{:?}", dispatched.compensation);
+    };
+    assert!(
+        handle.payload["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("terminate-instances --instance-ids i-9"),
+        "{:?}",
+        handle.payload
+    );
+}
+
+#[test]
 fn a_call_aws_create_dns_batch_registers_a_delete_of_the_same_records() {
     // Owner 2026-11-08: Route 53 CREATE is invertible by DELETE of the same
     // record sets; UPSERT is a Pivot. Setup: a CREATE batch of one A record.

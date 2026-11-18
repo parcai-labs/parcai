@@ -2,9 +2,8 @@
 
 A deploy graph provisions an instance, creates a DNS record, then pauses
 before Slack. Rewinding the graph to the first step changes the instance
-type and runs the nodes again. Without the runtime, the first instance and
-DNS record stay. With the runtime, the shim tells it to unwind those steps
-before the graph continues.
+type and runs the nodes again. The first instance and DNS record stay.
+The operator removes them with `parcai unwind`.
 """
 
 from __future__ import annotations

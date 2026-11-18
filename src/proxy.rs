@@ -32,8 +32,10 @@ use crate::dispatch::dispatch;
 use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
-use crate::mcp::HEADER_LABEL;
 use crate::unwind::{begin, walk, UnwindRequest};
+
+/// Stored label prefix for an `X-Parcai-Filament` value that is not a filament id.
+const HEADER_LABEL: &str = "header:";
 
 /// Stored label prefix for a W3C trace id (Debt-012: never the filament itself).
 const TRACE_LABEL: &str = "trace:";
@@ -284,22 +286,23 @@ fn error_reply(id: &Value, code: i32, message: &str) -> String {
     json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}).to_string()
 }
 
-/// The upstream MCP servers.
+/// The upstream MCP servers named by `PARCAI_UPSTREAMS`.
 ///
-/// `PARCAI_UPSTREAMS` is one or more entries separated by `;;`; see
-/// [`parse_upstreams`]. When it is unset, parcai starts `mcp-server` beside
-/// its own binary.
+/// One or more entries separated by `;;`; see [`parse_upstreams`]. An empty
+/// value is an error. Parcai does not start a server of its own.
 pub fn configured_upstreams() -> Result<Vec<Upstream>, String> {
-    let entries = parse_upstreams(&std::env::var("PARCAI_UPSTREAMS").unwrap_or_default())?;
-    if !entries.is_empty() {
-        return Ok(entries);
+    upstreams_from(&std::env::var("PARCAI_UPSTREAMS").unwrap_or_default())
+}
+
+/// Parse `raw` the way [`configured_upstreams`] parses the environment variable.
+pub fn upstreams_from(raw: &str) -> Result<Vec<Upstream>, String> {
+    let entries = parse_upstreams(raw)?;
+    if entries.is_empty() {
+        return Err(
+            "PARCAI_UPSTREAMS is unset. Name the upstream MCP servers, separated by ;;.".into(),
+        );
     }
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|dir| dir.join("mcp-server")))
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| "mcp-server".to_string());
-    Ok(vec![Upstream::Local(vec![sibling])])
+    Ok(entries)
 }
 
 /// One `PARCAI_UPSTREAMS` entry.
@@ -947,9 +950,7 @@ impl Gateway {
                 Scope::Anonymous { filament_id, .. } => Some(*filament_id),
                 Scope::Header(value) => match FilamentId::parse(value) {
                     Ok(filament_id) => Some(filament_id),
-                    Err(_) => {
-                        log.filament_for_label(&format!("{}{value}", crate::mcp::HEADER_LABEL))?
-                    }
+                    Err(_) => log.filament_for_label(&format!("{HEADER_LABEL}{value}"))?,
                 },
                 Scope::Trace(trace_id) => {
                     log.filament_for_label(&format!("{TRACE_LABEL}{trace_id}"))?
@@ -1212,8 +1213,7 @@ fn with_scope(message: &str, scope: &Scope) -> String {
 }
 
 /// One line on the `parcai spin` control socket: `stop`, `cast`,
-/// `sever <filament_id>`, or a JSON `unwind` object (same shape as the old
-/// `mcp-server` socket).
+/// `sever <filament_id>`, or a JSON `unwind` object.
 pub fn spin_control(line: &str, gateway: &Gateway, stop: &AtomicBool) -> String {
     let trimmed = line.trim();
     if trimmed.starts_with('{') {
