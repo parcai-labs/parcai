@@ -306,7 +306,7 @@ Commands:
 Environment:
   PARCAI_DB           Path to the step log. Required by every command except help.
   PARCAI_PORT         Port for spin when --port is not given. Default 8080.
-  PARCAI_DOWNSTREAMS  Upstream MCP servers, separated by \";;\": a command to start, or an https URL
+  PARCAI_UPSTREAMS    Upstream MCP servers, separated by \";;\": a command to start, or an https URL
                       with bearer_env=NAME or header_env=NAME naming the variable that holds its key,
                       or bearer_keychain=NAME or header_keychain=NAME for OS keychain entry parcai/NAME.
                       Default: mcp-server beside parcai.
@@ -693,7 +693,7 @@ mod tests {
             "help",
             "PARCAI_DB",
             "PARCAI_PORT",
-            "PARCAI_DOWNSTREAMS",
+            "PARCAI_UPSTREAMS",
         ] {
             assert!(overview.contains(word), "overview is missing {word}");
         }

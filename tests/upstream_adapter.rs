@@ -355,7 +355,7 @@ fn an_mcp_server_401_does_not_probe() {
         calls: Mutex::new(Vec::new()),
         replies: RefCell::new(vec![
             Err(parcai::failure_from_upstream_transport(
-                "downstream https://mcp.example/mcp: HTTP 401",
+                "upstream https://mcp.example/mcp: HTTP 401",
             )),
             Ok(json!({"content": [], "isError": false})),
         ]),
@@ -382,7 +382,7 @@ fn an_mcp_server_401_does_not_probe() {
     ));
     for code in [401, 403, 429] {
         let error = parcai::failure_from_upstream_transport(&format!(
-            "downstream https://mcp.example/mcp: HTTP {code}"
+            "upstream https://mcp.example/mcp: HTTP {code}"
         ));
         assert!(
             matches!(error, AdapterError::NotApplied { .. }),
@@ -390,10 +390,10 @@ fn an_mcp_server_401_does_not_probe() {
         );
     }
     let server_down =
-        parcai::failure_from_upstream_transport("downstream https://mcp.example/mcp: HTTP 503");
+        parcai::failure_from_upstream_transport("upstream https://mcp.example/mcp: HTTP 503");
     assert!(matches!(server_down, AdapterError::Execution { .. }));
     let reset = parcai::failure_from_upstream_transport(
-        "downstream https://mcp.example/mcp: connection reset",
+        "upstream https://mcp.example/mcp: connection reset",
     );
     assert!(matches!(reset, AdapterError::Execution { .. }));
 }

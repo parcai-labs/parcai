@@ -1,5 +1,5 @@
 //! The harness talks only to parcai. Parcai forwards a tool call to the
-//! downstream MCP server that listed the tool. That server is the resource
+//! upstream MCP server that listed the tool. That server is the resource
 //! adapter and is the one that calls the provider. Success: tools/list names
 //! parcai, a known tool is forwarded to the server that owns it, and an
 //! unknown tool is refused without a forward.
@@ -9,7 +9,7 @@ use parcai::proxy::{trace_id_from_meta, FilamentRouter, Proxy, Route, Scope};
 use serde_json::json;
 
 #[test]
-fn parcai_routes_a_tool_to_the_downstream_that_listed_it() {
+fn parcai_routes_a_tool_to_the_upstream_that_listed_it() {
     let mut proxy = Proxy::new();
     proxy.learn(0, &[tool("provision_aws_ec2"), tool("create_dns_record")]);
     proxy.learn(1, &[tool("refund_charge")]);
@@ -39,8 +39,8 @@ fn parcai_routes_a_tool_to_the_downstream_that_listed_it() {
         )
         .unwrap()
     {
-        Route::Forward { downstream, message } => {
-            assert_eq!(downstream, 1);
+        Route::Forward { upstream, message } => {
+            assert_eq!(upstream, 1);
             assert!(message.contains("refund_charge"));
         }
         Route::Reply(_) => panic!("a known tool is forwarded"),

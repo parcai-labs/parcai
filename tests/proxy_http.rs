@@ -1,6 +1,6 @@
 //! `parcai spin` listens on 127.0.0.1 and the harness POSTs MCP JSON-RPC to
 //! `/mcp` (Streamable HTTP, owner 2026-11-06). These tests use a fake
-//! downstream adapter, so no provider is contacted.
+//! upstream adapter, so no provider is contacted.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -13,7 +13,7 @@ use std::time::Duration;
 use parcai::proxy::{serve_http, spin_control, Gateway, Proxy};
 use serde_json::{json, Value};
 
-/// A downstream that answers every forwarded call with the `_meta` it got.
+/// A upstream that answers every forwarded call with the `_meta` it got.
 fn echo_gateway() -> Arc<Gateway> {
     let mut proxy = Proxy::new();
     proxy.learn(
@@ -22,7 +22,7 @@ fn echo_gateway() -> Arc<Gateway> {
     );
     Arc::new(Gateway::new(
         proxy,
-        Box::new(|_downstream, message| {
+        Box::new(|_upstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())
         }),
@@ -81,7 +81,7 @@ fn call_with_trace(id: u64, trace_id: &str) -> String {
 }
 
 #[test]
-fn a_harness_posts_to_mcp_and_parcai_passes_the_filament_downstream() {
+fn a_harness_posts_to_mcp_and_parcai_passes_the_filament_upstream() {
     // The harness is an MCP client of a parcai process it did not start.
     // Setup: one headerless call and one call with X-Parcai-Filament. Success:
     // both answer 200 with JSON, the headerless call carries a parcai-minted
@@ -142,7 +142,7 @@ fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
     );
     let gateway = Arc::new(Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())
@@ -227,7 +227,7 @@ fn cast_on_the_spin_socket_moves_headerless_calls_to_a_new_filament() {
 fn overlapping_headerless_calls_each_after_initialize_share_one_filament() {
     // Owner 2026-11-13: an initialize no longer starts a new filament. A
     // default LangChain agent sends initialize before every tool call and
-    // may send two calls at once. Setup: the downstream holds one headerless
+    // may send two calls at once. Setup: the upstream holds one headerless
     // call open; an initialize and a second headerless call arrive on other
     // connections. Success: the initialize is answered, not refused; both
     // calls succeed on the same filament; stopping parcai waits for the held
@@ -243,7 +243,7 @@ fn overlapping_headerless_calls_each_after_initialize_share_one_filament() {
     );
     let gateway = Arc::new(Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             entered_tx.lock().unwrap().send(()).unwrap();
             gate.lock().unwrap().recv().unwrap();
             let request: Value = serde_json::from_str(message).unwrap();
@@ -301,7 +301,7 @@ fn a_shared_traceparent_groups_calls_and_a_header_wins() {
     );
     let gateway = Gateway::new(
         proxy,
-        Box::new(|_downstream, message| {
+        Box::new(|_upstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"ok": true}}).to_string())
         }),
@@ -355,7 +355,7 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     // refusing, not the adapter. Setup: a real PARCAI_DB with a labeled
     // filament, a UUID filament, and the anonymous filament, all UNWINDING.
     // Success: a call naming each of them gets -32002 and never reaches the
-    // downstream; once one finishes unwinding its calls go through again; a
+    // upstream; once one finishes unwinding its calls go through again; a
     // new label with no filament yet goes through.
     use parcai::{FilamentId, ParcaiDb};
 
@@ -378,7 +378,7 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     );
     let gateway = Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({"jsonrpc": "2.0", "id": request["id"], "result": {"meta": request["params"]["_meta"]}}).to_string())

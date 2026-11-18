@@ -1,4 +1,4 @@
-//! `PARCAI_DOWNSTREAMS` names local MCP servers to start and, from 2026-11-09,
+//! `PARCAI_UPSTREAMS` names local MCP servers to start and, from 2026-11-09,
 //! hosted MCP servers to call over HTTPS (owner 2026-11-09). A hosted entry
 //! names where its key comes from, never the key itself.
 
@@ -9,9 +9,9 @@ fn no_keychain(name: &str) -> Result<String, String> {
 }
 
 #[test]
-fn downstream_entries_are_local_commands_or_hosted_urls_with_a_key_source() {
+fn upstream_entries_are_local_commands_or_hosted_urls_with_a_key_source() {
     // Owner 2026-11-09 (Debt-016): keys come from an environment variable,
-    // never a plaintext config value. Setup: a PARCAI_DOWNSTREAMS value mixing
+    // never a plaintext config value. Setup: a PARCAI_UPSTREAMS value mixing
     // a local command and hosted servers in each supported form. Success:
     // the command stays a local argv; https URLs become hosted upstreams with
     // a Bearer variable, a whole-header variable (for Atlassian Basic auth),

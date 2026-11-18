@@ -43,7 +43,7 @@ fn a_tools_call_through_spin_records_a_step_and_stamps_the_token() {
     let seen_forward = std::sync::Arc::clone(&seen);
     let gateway = Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             seen_forward.lock().unwrap().push(request.clone());
             let id = request["id"].clone();
@@ -119,7 +119,7 @@ fn a_read_is_an_observation_linked_to_the_step_before_it() {
     proxy.set_credential(0, "mcp.example.com");
     let gateway = Gateway::new(
         proxy,
-        Box::new(|_downstream, message| {
+        Box::new(|_upstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             let command = request["params"]["arguments"]["cli_command"]
                 .as_str()
@@ -209,7 +209,7 @@ fn sever_on_the_spin_socket_refuses_later_calls_on_a_named_filament() {
     let counter = Arc::clone(&forwarded);
     let gateway = Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             counter.fetch_add(1, Ordering::SeqCst);
             let request: Value = serde_json::from_str(message).unwrap();
             Ok(json!({
@@ -295,7 +295,7 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
     let seen_forward = Arc::clone(&seen);
     let gateway = Gateway::new(
         proxy,
-        Box::new(move |_downstream, message| {
+        Box::new(move |_upstream, message| {
             let request: Value = serde_json::from_str(message).unwrap();
             seen_forward.lock().unwrap().push(request.clone());
             let command = request["params"]["arguments"]["cli_command"]

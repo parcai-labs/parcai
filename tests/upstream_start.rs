@@ -110,14 +110,10 @@ fn spin_starts_local_and_hosted_upstreams_and_gives_each_only_its_own_key() {
     assert!(listed.contains("stripe_api_read"), "{listed}");
 
     let call = r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stripe_api_read","arguments":{}}}"#;
-    let Route::Forward {
-        downstream,
-        message,
-    } = proxy.handle(call).unwrap()
-    else {
+    let Route::Forward { upstream, message } = proxy.handle(call).unwrap() else {
         panic!("a hosted tool is forwarded");
     };
-    let reply = forward(downstream, &message).unwrap();
+    let reply = forward(upstream, &message).unwrap();
     assert!(reply.contains("\"id\":9"), "{reply}");
     assert_eq!(
         seen.recv().unwrap(),

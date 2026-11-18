@@ -1,5 +1,8 @@
 //! Parcai is the only MCP server the harness can see.
 //!
+//! The harness is downstream: it connects to parcai and sends requests.
+//! The MCP servers parcai calls are upstream. `PARCAI_UPSTREAMS` names them.
+//!
 //! `parcai spin` listens on 127.0.0.1 and the harness POSTs JSON-RPC to `/mcp`.
 //! The harness does not start parcai, so a harness crash leaves parcai, the
 //! filaments, and the adapters running. A tool call is mediated by `dispatch`
@@ -38,18 +41,18 @@ const TRACE_LABEL: &str = "trace:";
 /// Where a harness request goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Route {
-    /// Parcai answers. The downstream servers are not contacted.
+    /// Parcai answers. The upstream servers are not contacted.
     Reply(String),
-    /// The original request line is sent to this downstream server.
-    Forward { downstream: usize, message: String },
+    /// The original request line is sent to this upstream server.
+    Forward { upstream: usize, message: String },
 }
 
-/// Tool names learned from downstream `tools/list` results.
+/// Tool names learned from upstream `tools/list` results.
 #[derive(Debug, Default)]
 pub struct Proxy {
     owners: BTreeMap<String, usize>,
     tools: Vec<Value>,
-    /// `credential_id` per downstream index (owner 2026-11-09).
+    /// `credential_id` per upstream index (owner 2026-11-09).
     credentials: Vec<String>,
 }
 
@@ -58,9 +61,9 @@ impl Proxy {
         Self::default()
     }
 
-    /// Remember tools from one downstream server. The first server to list a
+    /// Remember tools from one upstream server. The first server to list a
     /// name keeps it.
-    pub fn learn(&mut self, downstream: usize, tools: &[Value]) {
+    pub fn learn(&mut self, upstream: usize, tools: &[Value]) {
         for tool in tools {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
@@ -68,31 +71,31 @@ impl Proxy {
             if self.owners.contains_key(name) {
                 continue;
             }
-            self.owners.insert(name.to_string(), downstream);
+            self.owners.insert(name.to_string(), upstream);
             self.tools.push(tool.clone());
         }
     }
 
-    /// Set the step-log `credential_id` for `downstream`.
-    pub fn set_credential(&mut self, downstream: usize, credential_id: impl Into<String>) {
+    /// Set the step-log `credential_id` for `upstream`.
+    pub fn set_credential(&mut self, upstream: usize, credential_id: impl Into<String>) {
         let credential_id = credential_id.into();
-        if self.credentials.len() <= downstream {
-            self.credentials.resize(downstream + 1, String::new());
+        if self.credentials.len() <= upstream {
+            self.credentials.resize(upstream + 1, String::new());
         }
-        self.credentials[downstream] = credential_id;
+        self.credentials[upstream] = credential_id;
     }
 
-    /// The `credential_id` for `downstream`, or `"upstream-{n}"` if unset.
-    pub fn credential(&self, downstream: usize) -> &str {
+    /// The `credential_id` for `upstream`, or `"upstream"` if none was set.
+    pub fn credential(&self, upstream: usize) -> &str {
         self.credentials
-            .get(downstream)
+            .get(upstream)
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .unwrap_or("upstream")
     }
 
-    /// Downstream index whose `credential_id` matches, if any.
-    pub fn downstream_for_credential(&self, credential_id: &str) -> Option<usize> {
+    /// Upstream index whose `credential_id` matches, if any.
+    pub fn upstream_for_credential(&self, credential_id: &str) -> Option<usize> {
         self.credentials
             .iter()
             .position(|id| id == credential_id)
@@ -120,8 +123,8 @@ impl Proxy {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 match self.owners.get(name) {
-                    Some(downstream) => Ok(Route::Forward {
-                        downstream: *downstream,
+                    Some(upstream) => Ok(Route::Forward {
+                        upstream: *upstream,
                         message: line.trim().to_string(),
                     }),
                     None => Ok(Route::Reply(error_reply(
@@ -283,11 +286,11 @@ fn error_reply(id: &Value, code: i32, message: &str) -> String {
 
 /// The upstream MCP servers.
 ///
-/// `PARCAI_DOWNSTREAMS` is one or more entries separated by `;;`; see
+/// `PARCAI_UPSTREAMS` is one or more entries separated by `;;`; see
 /// [`parse_upstreams`]. When it is unset, parcai starts `mcp-server` beside
 /// its own binary.
 pub fn configured_upstreams() -> Result<Vec<Upstream>, String> {
-    let entries = parse_upstreams(&std::env::var("PARCAI_DOWNSTREAMS").unwrap_or_default())?;
+    let entries = parse_upstreams(&std::env::var("PARCAI_UPSTREAMS").unwrap_or_default())?;
     if !entries.is_empty() {
         return Ok(entries);
     }
@@ -299,7 +302,7 @@ pub fn configured_upstreams() -> Result<Vec<Upstream>, String> {
     Ok(vec![Upstream::Local(vec![sibling])])
 }
 
-/// One `PARCAI_DOWNSTREAMS` entry.
+/// One `PARCAI_UPSTREAMS` entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Upstream {
     /// A command parcai starts and talks to over stdio. It inherits parcai's
@@ -382,7 +385,7 @@ fn parse_upstream(entry: &str) -> Result<Upstream, String> {
                 .collect(),
         ));
     }
-    let refuse = |why: &str| Err(format!("downstream {first}: {why}"));
+    let refuse = |why: &str| Err(format!("upstream {first}: {why}"));
     if first.starts_with("http://") && !loopback(first) {
         return refuse("use https; plain http is allowed only to 127.0.0.1 or localhost");
     }
@@ -422,7 +425,7 @@ fn loopback(url: &str) -> bool {
 }
 
 /// A hosted MCP server reached over Streamable HTTP. One request at a time,
-/// like a local [`Downstream`].
+/// like a local [`LocalUpstream`].
 pub struct RemoteUpstream {
     url: String,
     authorization: Option<String>,
@@ -451,7 +454,7 @@ impl RemoteUpstream {
     /// POST one JSON-RPC line and return the reply line. A notification
     /// returns an empty string. Errors name the URL, never the key.
     pub fn exchange(&mut self, line: &str) -> Result<String, String> {
-        let fail = |why: String| format!("downstream {}: {why}", self.url);
+        let fail = |why: String| format!("upstream {}: {why}", self.url);
         let request: Value = serde_json::from_str(line).map_err(|e| fail(e.to_string()))?;
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         let mut post = self
@@ -584,13 +587,13 @@ pub fn keychain_error(error: &keyring::Error, name: &str) -> String {
     }
 }
 
-struct Downstream {
+struct LocalUpstream {
     stdin: Option<ChildStdin>,
     stdout: BufReader<std::process::ChildStdout>,
     child: Child,
 }
 
-impl Downstream {
+impl LocalUpstream {
     /// Start `argv` with parcai's environment minus the `hidden` variables.
     fn spawn(argv: &[String], hidden: &[&str]) -> Result<Self, String> {
         let mut command = Command::new(&argv[0]);
@@ -607,9 +610,9 @@ impl Downstream {
         std::os::unix::process::CommandExt::process_group(&mut command, 0);
         let mut child = command
             .spawn()
-            .map_err(|error| format!("downstream {}: {error}", argv[0]))?;
-        let stdin = child.stdin.take().ok_or("downstream stdin")?;
-        let stdout = child.stdout.take().ok_or("downstream stdout")?;
+            .map_err(|error| format!("upstream {}: {error}", argv[0]))?;
+        let stdin = child.stdin.take().ok_or("upstream stdin")?;
+        let stdout = child.stdout.take().ok_or("upstream stdout")?;
         Ok(Self {
             stdin: Some(stdin),
             stdout: BufReader::new(stdout),
@@ -618,7 +621,7 @@ impl Downstream {
     }
 
     fn exchange(&mut self, line: &str) -> Result<String, String> {
-        let stdin = self.stdin.as_mut().ok_or("downstream is closed")?;
+        let stdin = self.stdin.as_mut().ok_or("upstream is closed")?;
         writeln!(stdin, "{line}").map_err(|error| error.to_string())?;
         stdin.flush().map_err(|error| error.to_string())?;
         let mut response = String::new();
@@ -626,14 +629,14 @@ impl Downstream {
             .read_line(&mut response)
             .map_err(|error| error.to_string())?;
         if response.is_empty() {
-            return Err("downstream closed its output".into());
+            return Err("upstream closed its output".into());
         }
         Ok(response.trim().to_string())
     }
 
     /// Send a notification. MCP servers do not answer one.
     fn notify(&mut self, line: &str) -> Result<(), String> {
-        let stdin = self.stdin.as_mut().ok_or("downstream is closed")?;
+        let stdin = self.stdin.as_mut().ok_or("upstream is closed")?;
         writeln!(stdin, "{line}").map_err(|error| error.to_string())?;
         stdin.flush().map_err(|error| error.to_string())
     }
@@ -641,37 +644,32 @@ impl Downstream {
 
 /// A started upstream, local or hosted.
 enum Link {
-    Local(Downstream),
+    Local(LocalUpstream),
     Remote(RemoteUpstream),
 }
 
 impl Link {
     fn exchange(&mut self, line: &str) -> Result<String, String> {
         match self {
-            Link::Local(downstream) => downstream.exchange(line),
+            Link::Local(upstream) => upstream.exchange(line),
             Link::Remote(remote) => remote.exchange(line),
         }
     }
 
     fn notify(&mut self, line: &str) -> Result<(), String> {
         match self {
-            Link::Local(downstream) => downstream.notify(line),
+            Link::Local(upstream) => upstream.notify(line),
             Link::Remote(remote) => remote.exchange(line).map(drop),
         }
     }
 }
 
-impl Drop for Downstream {
+impl Drop for LocalUpstream {
     /// Closing stdin lets the adapter finish an unwind it is running, then exit.
     fn drop(&mut self) {
         drop(self.stdin.take());
         let _ = self.child.wait();
     }
-}
-
-/// Start the configured upstreams and learn which tools each one lists.
-pub fn start_downstreams() -> Result<(Proxy, Forward), String> {
-    start_upstreams(configured_upstreams()?, |name| std::env::var(name).ok())
 }
 
 /// Start local upstreams, connect to hosted ones, and learn their tools.
@@ -691,21 +689,21 @@ pub fn start_upstreams(
             _ => None,
         })
         .collect();
-    let mut downstreams = Vec::with_capacity(entries.len());
+    let mut upstreams = Vec::with_capacity(entries.len());
     let mut proxy = Proxy::new();
     for (index, entry) in entries.iter().enumerate() {
-        let mut downstream = match entry {
-            Upstream::Local(argv) => Link::Local(Downstream::spawn(argv, &hidden)?),
+        let mut upstream = match entry {
+            Upstream::Local(argv) => Link::Local(LocalUpstream::spawn(argv, &hidden)?),
             Upstream::Remote { url, key } => {
                 let authorization = key
                     .as_ref()
                     .map(|key| authorization(key, &env, keychain_secret))
                     .transpose()
-                    .map_err(|error| format!("downstream {url}: {error}"))?;
+                    .map_err(|error| format!("upstream {url}: {error}"))?;
                 Link::Remote(RemoteUpstream::new(url.clone(), authorization))
             }
         };
-        downstream.exchange(
+        upstream.exchange(
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{
                 "protocolVersion": "2025-06-18",
                 "capabilities": {},
@@ -713,9 +711,9 @@ pub fn start_upstreams(
             }})
             .to_string(),
         )?;
-        downstream
+        upstream
             .notify(&json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())?;
-        let listed = downstream
+        let listed = upstream
             .exchange(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}).to_string())?;
         let listed: Value = serde_json::from_str(&listed).map_err(|error| error.to_string())?;
         let tools = listed
@@ -725,15 +723,15 @@ pub fn start_upstreams(
             .unwrap_or_default();
         proxy.learn(index, &tools);
         proxy.set_credential(index, entry.credential_id());
-        downstreams.push(downstream);
+        upstreams.push(upstream);
     }
     Ok((
         proxy,
-        Box::new(move |index, line| downstreams[index].exchange(line)),
+        Box::new(move |index, line| upstreams[index].exchange(line)),
     ))
 }
 
-/// Sends one JSON-RPC line to downstream `index` and returns its reply line.
+/// Sends one JSON-RPC line to upstream `index` and returns its reply line.
 pub type Forward = Box<dyn FnMut(usize, &str) -> Result<String, String> + Send>;
 
 /// What `parcai spin` does with one POSTed JSON-RPC message.
@@ -785,10 +783,7 @@ impl Gateway {
         match self.proxy.handle(body) {
             Err(error) => Some(error_reply(&id, -32700, &error)),
             Ok(Route::Reply(reply)) => Some(reply),
-            Ok(Route::Forward {
-                downstream,
-                message,
-            }) => {
+            Ok(Route::Forward { upstream, message }) => {
                 let scope = {
                     let mut router = self.router.lock().expect("router");
                     if let Some(value) = header {
@@ -812,7 +807,7 @@ impl Gateway {
                 if let Some(refusal) = self.refuse_unwinding(&id, &scope) {
                     return Some(refusal);
                 }
-                Some(self.dispatch_tools_call(&id, downstream, &message, &scope))
+                Some(self.dispatch_tools_call(&id, upstream, &message, &scope))
             }
         }
     }
@@ -821,7 +816,7 @@ impl Gateway {
     fn dispatch_tools_call(
         &self,
         id: &Value,
-        downstream: usize,
+        upstream: usize,
         message: &str,
         scope: &Scope,
     ) -> String {
@@ -846,15 +841,15 @@ impl Gateway {
             // No step log configured: bare-forward (routing-only tests).
             let message = with_scope(message, scope);
             return match self.forward.lock().expect("forward").as_mut() {
-                Some(forward) => forward(downstream, &message)
+                Some(forward) => forward(upstream, &message)
                     .unwrap_or_else(|error| error_reply(id, -32603, &error)),
                 None => error_reply(id, -32603, "parcai is stopping"),
             };
         };
 
-        let credential_id = self.proxy.credential(downstream).to_string();
+        let credential_id = self.proxy.credential(upstream).to_string();
         let client = IndexedClient {
-            downstream,
+            upstream,
             forward: Arc::clone(&self.forward),
         };
         let adapter = UpstreamAdapter::new(credential_id.clone(), &client);
@@ -1027,7 +1022,7 @@ impl Gateway {
             Ok(adapter_id) => adapter_id,
             Err(error) => return encode_error(&error),
         };
-        let Some(downstream) = self.proxy.downstream_for_credential(&adapter_id) else {
+        let Some(upstream) = self.proxy.upstream_for_credential(&adapter_id) else {
             return encode_error(&format!(
                 "no upstream configured for credential {adapter_id}"
             ));
@@ -1041,10 +1036,7 @@ impl Gateway {
         let db_path = database.to_path_buf();
         let forward = Arc::clone(&self.forward);
         thread::spawn(move || {
-            let client = IndexedClient {
-                downstream,
-                forward,
-            };
+            let client = IndexedClient { upstream, forward };
             let adapter = UpstreamAdapter::new(adapter_id, &client);
             let mut walked = match ParcaiDb::open(&db_path) {
                 Ok(log) => log,
@@ -1063,7 +1055,7 @@ impl Gateway {
         json!({"ok": true, "started": true, "filament_id": filament_id.to_string()}).to_string()
     }
 
-    /// Close the downstream adapters. Waits for each to exit.
+    /// Close the upstream adapters. Waits for each to exit.
     pub fn close(&self) {
         drop(self.forward.lock().expect("forward").take());
     }
@@ -1109,7 +1101,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Forwards `tools/call` through the shared Gateway forwarder.
 struct IndexedClient {
-    downstream: usize,
+    upstream: usize,
     forward: Arc<Mutex<Option<Forward>>>,
 }
 
@@ -1124,7 +1116,7 @@ impl UpstreamClient for IndexedClient {
         let reply = {
             let mut guard = self.forward.lock().expect("forward");
             match guard.as_mut() {
-                Some(forward) => forward(self.downstream, &request.to_string()),
+                Some(forward) => forward(self.upstream, &request.to_string()),
                 None => Err("parcai is stopping".into()),
             }
         }
@@ -1301,7 +1293,8 @@ pub fn spin(
     let listener = TcpListener::bind(("127.0.0.1", port))
         .map_err(|error| format!("127.0.0.1:{port}: {error}"))?;
     let address = listener.local_addr().map_err(|error| error.to_string())?;
-    let (proxy, forward) = start_downstreams()?;
+    let (proxy, forward) =
+        start_upstreams(configured_upstreams()?, |name| std::env::var(name).ok())?;
     let gateway = Arc::new(Gateway::new(proxy, forward).with_database(database));
     let control = Arc::clone(&gateway);
     let stopper = Arc::clone(&stop);
