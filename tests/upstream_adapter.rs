@@ -198,6 +198,59 @@ fn a_lost_call_with_no_read_is_not_sent_again() {
 }
 
 #[test]
+fn a_slack_send_records_an_edit_on_the_parcai_tools_server() {
+    // ADR-007, owner 2026-11-12: a Slack post is undone by editing it to
+    // "This message was rolled back by Parcai." through Parcai's own MCP
+    // server. Setup: the official post tool, slack_send_message, returns the
+    // channel and message ts. Success: the undo names parcai_slack_edit_message
+    // on credential parcai, with that channel, ts, and the rollback text.
+    // The official server is not asked to edit.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"ok\":true,\"channel\":\"C123\",\"ts\":\"1503435956.000247\"}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.slack.com", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "mcp.slack.com",
+            "slack_send_message",
+            "mcp.slack.com:slack_send_message",
+            json!({"channel_id": "C123", "message": "hello"}),
+        ),
+        "tok-slack",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    let calls = upstream.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "slack_send_message");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!(
+            "expected a resolved edit, got {:?}",
+            dispatched.compensation
+        );
+    };
+    assert_eq!(handle.adapter_id, "parcai");
+    assert_eq!(handle.inverse_operation, "parcai_slack_edit_message");
+    assert_eq!(handle.payload["channel"], "C123");
+    assert_eq!(handle.payload["ts"], "1503435956.000247");
+    assert_eq!(
+        handle.payload["text"],
+        "This message was rolled back by Parcai."
+    );
+}
+
+#[test]
 fn an_unknown_upstream_tool_is_a_pivot_and_still_runs() {
     // Locked invariant: a tool with no mapped inverse is a Pivot. Setup: a
     // tool name the bundled specs do not know. Success: register_compensation

@@ -13,6 +13,7 @@ pub mod db;
 pub mod dispatch;
 pub mod hashing;
 pub mod proxy;
+pub mod tools;
 pub mod unwind;
 
 pub use adapter::{

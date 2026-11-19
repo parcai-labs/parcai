@@ -4,6 +4,8 @@
 
 use serde_json::{json, Value};
 
+use crate::tools::{ROLLBACK_TEXT, SLACK_EDIT_TOOL, TOOLS_CREDENTIAL};
+
 use crate::adapter::{
     AdapterError, CompensationHandle, DispatchEnvelope, PendingCompensation, ProbeOutcome,
     ProbeResult, ResourceAdapter, VerifiedEnvelope,
@@ -141,6 +143,19 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
             adapter_id: self.credential_id.clone(),
             operation: envelope.operation.clone(),
         };
+        if envelope.operation == "slack_send_message" {
+            // The official Slack server has no edit tool. The inverse is sent
+            // to the local `parcai tools` process, whose credential is the
+            // binary name `parcai`.
+            return Ok(PendingCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: TOOLS_CREDENTIAL.into(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+                inverse_operation: SLACK_EDIT_TOOL.into(),
+                payload: envelope.payload.clone(),
+            });
+        }
         if envelope.operation != "call_aws" {
             return Err(irreversible());
         }
@@ -163,6 +178,26 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
         pending: &PendingCompensation,
         outcome: &Value,
     ) -> Result<CompensationHandle, AdapterError> {
+        if pending.inverse_operation == SLACK_EDIT_TOOL {
+            let Some(inverse) =
+                slack_edit_arguments(&pending.payload, outcome, &pending.action_token)
+            else {
+                return Err(AdapterError::CompensationUnresolved {
+                    adapter_id: pending.adapter_id.clone(),
+                    operation: pending.operation.clone(),
+                    detail: "slack post named no channel and ts to edit".into(),
+                });
+            };
+            return Ok(CompensationHandle {
+                handle_id: pending.action_token.clone(),
+                adapter_id: pending.adapter_id.clone(),
+                operation: pending.operation.clone(),
+                resource_ref: pending.resource_ref.clone(),
+                inverse_operation: pending.inverse_operation.clone(),
+                payload: inverse,
+                idempotency_token: format!("undo-{}", pending.action_token),
+            });
+        }
         let Some(inverse) = aws_cli::inverse_arguments(&pending.payload, outcome) else {
             return Err(AdapterError::CompensationUnresolved {
                 adapter_id: self.credential_id.clone(),
@@ -302,6 +337,27 @@ fn has_instances(state: &Value) -> bool {
                     .and_then(Value::as_array)
                     .is_some_and(|instances| !instances.is_empty())
             })
+}
+
+/// Arguments for `parcai_slack_edit_message`. Channel and ts come from the
+/// post result (`chat.postMessage` returns both). The request's `channel_id`
+/// fills in when the result names only a ts.
+fn slack_edit_arguments(request: &Value, outcome: &Value, token: &str) -> Option<Value> {
+    let channel = text_field(outcome, "channel")
+        .or_else(|| text_field(outcome, "channel_id"))
+        .or_else(|| text_field(request, "channel_id"))
+        .or_else(|| text_field(request, "channel"))?;
+    let ts = text_field(outcome, "ts").or_else(|| text_field(outcome, "message_ts"))?;
+    Some(json!({
+        "channel": channel,
+        "ts": ts,
+        "text": ROLLBACK_TEXT,
+        "idempotency_token": token,
+    }))
+}
+
+fn text_field(value: &Value, name: &str) -> Option<String> {
+    value.get(name).and_then(Value::as_str).map(str::to_string)
 }
 
 fn first_command(arguments: &Value) -> Option<&str> {

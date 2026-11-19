@@ -14,6 +14,7 @@ use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, Resol
 use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::{spin_socket_path, unwind_report_path};
+use parcai::tools::{serve, SlackWeb};
 use parcai::{
     confirmed, plan_unwind, unwind_outcome, unwind_progress_path, AbortOutcome, CliCommand,
     OperatorResolution, ParcaiDb, StepId,
@@ -40,6 +41,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let CliCommand::Tools = &command {
+        return match serve(&SlackWeb::from_env()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let Some(database) = env::var_os("PARCAI_DB") else {
         eprintln!("set PARCAI_DB to the runtime database");
         return ExitCode::from(2);
@@ -47,6 +57,7 @@ fn main() -> ExitCode {
     let database = std::path::PathBuf::from(database);
     match command {
         CliCommand::Help { .. } => unreachable!("help returns before PARCAI_DB is read"),
+        CliCommand::Tools => unreachable!("tools returns before PARCAI_DB is read"),
         CliCommand::Spin { port } => run_spin(&database, port),
         CliCommand::Stop => print_stop(&database),
         CliCommand::Cast => cast(&database),

@@ -559,6 +559,135 @@ fn unwind_refuses_before_any_inverse_when_one_upstream_is_missing() {
     let _ = std::fs::remove_file(&db_path);
 }
 
+#[test]
+fn unwind_sends_a_slack_edit_to_the_parcai_tools_server() {
+    // ADR-007, owner 2026-11-12: the Slack inverse is not sent back to Slack's
+    // official server. Setup: a committed slack_send_message on mcp.slack.com,
+    // and parcai spin configured with that host plus the local tools credential
+    // parcai. Success: unwind calls parcai_slack_edit_message on the parcai
+    // upstream only, with the channel, ts, and rollback text.
+    let db_path = temp_db();
+    let _ = std::fs::remove_file(&db_path);
+    let mut proxy = Proxy::new();
+    proxy.set_credential(0, "mcp.slack.com");
+    proxy.set_credential(1, "parcai");
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, String, Value)>::new()));
+    let seen_forward = Arc::clone(&seen);
+    let gateway = Gateway::new(
+        proxy,
+        Box::new(move |upstream, message| {
+            let request: Value = serde_json::from_str(message).unwrap();
+            let name = request["params"]["name"].as_str().unwrap_or("").to_string();
+            let arguments = request["params"]["arguments"].clone();
+            seen_forward
+                .lock()
+                .unwrap()
+                .push((upstream, name, arguments));
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": [{"type": "text", "text": "{}"}], "isError": false}
+            })
+            .to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let filament_id = FilamentId::new();
+    {
+        let mut log = ParcaiDb::open(&db_path).unwrap();
+        log.ensure_filament(filament_id, "mcp.slack.com", None, Some("slack"))
+            .unwrap();
+        commit_slack_post(&mut log, filament_id);
+    }
+
+    let stop = AtomicBool::new(false);
+    let line = json!({
+        "cmd": "unwind",
+        "filament_id": filament_id.to_string(),
+        "keep_step": Value::Null,
+        "pivots": "halt"
+    })
+    .to_string();
+    let reply: Value = serde_json::from_str(&spin_control(&line, &gateway, &stop)).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    let report_path = parcai::proxy::unwind_report_path(&db_path, filament_id);
+    let report = wait_for_report(&report_path);
+    assert_eq!(report["ok"], true, "{report}");
+
+    let forwarded = seen.lock().unwrap();
+    assert_eq!(forwarded.len(), 1, "{forwarded:?}");
+    assert_eq!(
+        forwarded[0].0, 1,
+        "edit went to upstream {:?}",
+        forwarded[0].0
+    );
+    assert_eq!(forwarded[0].1, "parcai_slack_edit_message");
+    assert_eq!(forwarded[0].2["channel"], "C123");
+    assert_eq!(forwarded[0].2["ts"], "1503435956.000247");
+    assert_eq!(
+        forwarded[0].2["text"],
+        "This message was rolled back by Parcai."
+    );
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&report_path);
+}
+
+/// One slack_send_message, recorded the way `parcai spin` records a write.
+fn commit_slack_post(log: &mut ParcaiDb, filament_id: FilamentId) {
+    struct Body;
+    impl UpstreamClient for Body {
+        fn call_tool(&self, _name: &str, _arguments: &Value) -> Result<Value, AdapterError> {
+            Ok(json!({
+                "content": [{
+                    "type": "text",
+                    "text": "{\"ok\":true,\"channel\":\"C123\",\"ts\":\"1503435956.000247\"}"
+                }],
+                "isError": false
+            }))
+        }
+    }
+    let credential = "mcp.slack.com";
+    let adapter = UpstreamAdapter::new(credential, &Body);
+    let payload = json!({"channel_id": "C123", "message": "hello"});
+    let urn = adapter
+        .resource_urn("slack_send_message", &payload)
+        .unwrap();
+    let canonical = canonical_json(&payload.to_string()).unwrap();
+    let step_id = StepId::new(log.last_step(filament_id).unwrap() + 1).unwrap();
+    let target = ActionTarget {
+        adapter_id: credential,
+        operation: "slack_send_message",
+        args: &canonical,
+        resource_urn: &urn,
+    };
+    let token = idempotency_token(filament_id, step_id, &target);
+    let hash = action_hash(credential, &target);
+    let envelope = DispatchEnvelope::new(credential, "slack_send_message", urn.clone(), payload);
+    let dispatched = dispatch(
+        &adapter,
+        log,
+        envelope,
+        token.clone(),
+        Some((
+            StepInsert {
+                filament_id,
+                step_id,
+                credential_id: credential,
+                target: &target,
+                idempotency_token: &token,
+                action_hash: &hash,
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+}
+
 /// One run-instances, recorded the way `parcai spin` records a write.
 fn commit_instance(log: &mut ParcaiDb, filament_id: FilamentId, credential: &str, instance: &str) {
     struct Body(String);

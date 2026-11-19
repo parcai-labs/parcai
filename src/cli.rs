@@ -49,6 +49,9 @@ pub enum CliCommand {
     Help {
         topic: Option<String>,
     },
+    /// Stdio MCP server for undo tools an official server does not have.
+    /// Needs no `PARCAI_DB`.
+    Tools,
 }
 
 /// What the operator concluded after checking an Unknown step by hand.
@@ -60,7 +63,7 @@ pub enum ResolveOutcome {
 
 /// Every command `parcai help <command>` has a page for.
 /// `fila` is the short alias for `filaments`.
-pub const COMMANDS: [&str; 10] = [
+pub const COMMANDS: [&str; 11] = [
     "spin",
     "stop",
     "cast",
@@ -70,6 +73,7 @@ pub const COMMANDS: [&str; 10] = [
     "unwind",
     "sever",
     "resolve",
+    "tools",
     "help",
 ];
 
@@ -165,6 +169,12 @@ fn parse_command(args: &[String]) -> Result<CliCommand, String> {
         "unwind" => parse_unwind(&mut args),
         "sever" => parse_sever(&mut args),
         "resolve" => parse_resolve(&mut args),
+        "tools" => {
+            if args.next().is_some() {
+                return Err("parcai tools takes no arguments".into());
+            }
+            Ok(CliCommand::Tools)
+        }
         other => Err(format!("unknown command {other}")),
     }
 }
@@ -278,6 +288,7 @@ pub fn help_text(topic: Option<&str>) -> Result<String, String> {
         Some("unwind") => UNWIND,
         Some("sever") => SEVER,
         Some("resolve") => RESOLVE,
+        Some("tools") => TOOLS,
         Some("help") => HELP,
         Some(other) => return Err(format!("no help for {other}\nRun `parcai help` for usage.")),
     };
@@ -301,10 +312,11 @@ Commands:
   unwind <filament_id> --abort               Stop a running unwind after the current step.
   sever <filament_id> [--now]               Refuse further tool calls. Undoes nothing.
   resolve <filament_id> <step> --committed   Mark an Unknown step COMMITTED. --failed marks it FAILED.
+  tools                                      Stdio MCP server for undo tools an official server lacks.
   help [command]                             Show this list, or one command's page.
 
 Environment:
-  PARCAI_DB           Path to the step log. Required by every command except help.
+  PARCAI_DB           Path to the step log. Required by every command except help and tools.
   PARCAI_PORT         Port for spin when --port is not given. Default 8080.
   PARCAI_UPSTREAMS    Upstream MCP servers, separated by \";;\": a command to start, or an https URL
                       with bearer_env=NAME or header_env=NAME naming the variable that holds its key,
@@ -444,6 +456,23 @@ is rejected. Asks for `y` first.
 Example:
   parcai resolve <filament_id> 4 --committed
   parcai resolve <filament_id> 4 --failed
+";
+
+const TOOLS: &str = "\
+Usage: parcai tools
+
+MCP server on stdin and stdout for the undo tools an official MCP server does
+not have. `parcai spin` starts it when PARCAI_UPSTREAMS names this command.
+Slack edit and delete call Slack's Web API. The official Slack server stays
+a separate upstream.
+
+  PARCAI_SLACK_TOKEN  Bearer token for chat.update, chat.delete, and the
+                      thread-reply fallback. Not the variable named on the
+                      official Slack upstream.
+  PARCAI_SLACK_API    Slack Web API base. Default https://slack.com/api.
+
+Example:
+  PARCAI_SLACK_TOKEN=xoxp-... parcai tools
 ";
 
 const HELP: &str = "\
