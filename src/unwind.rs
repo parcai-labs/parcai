@@ -16,6 +16,7 @@ use crate::adapter::{
     stamp_idempotency_token, AdapterError, CompensationHandle, DispatchEnvelope, ProbeOutcome,
     ResourceAdapter,
 };
+use crate::adapters::aws_cli;
 use crate::compensation::{resolve_compensation, CompensationLog, IrreversibleCompensation};
 use crate::db::{DbError, ParcaiDb, WalkLock};
 use crate::dispatch::dispatch;
@@ -287,11 +288,11 @@ where
                         undo_one(
                             pick,
                             log,
+                            filament_id,
                             progress.as_deref(),
                             &mut undone,
                             &row,
                             handle,
-                            started,
                         )?;
                     }
                     ProbeSettlement::Halt {
@@ -331,7 +332,6 @@ where
                 let Some(handle) = row.handle.clone() else {
                     continue;
                 };
-                let started = Instant::now();
                 say(
                     progress.as_deref(),
                     &format!(
@@ -345,11 +345,11 @@ where
                 undo_one(
                     pick,
                     log,
+                    filament_id,
                     progress.as_deref(),
                     &mut undone,
                     &row,
                     handle,
-                    started,
                 )?;
             }
         }
@@ -401,16 +401,17 @@ pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
 fn undo_one<'a, A, F>(
     pick: &F,
     log: &mut ParcaiDb,
+    filament_id: FilamentId,
     progress: Option<&Path>,
     undone: &mut Vec<CompensationHandle>,
     row: &crate::db::UnwindRow,
     handle: CompensationHandle,
-    started: Instant,
 ) -> Result<(), AdapterError>
 where
     A: ResourceAdapter + ?Sized + 'a,
     F: Fn(&str) -> Result<&'a A, AdapterError>,
 {
+    let started = Instant::now();
     let adapter = pick(&handle.adapter_id)?;
     let envelope = DispatchEnvelope::new(
         handle.adapter_id.clone(),
@@ -427,25 +428,34 @@ where
     ) {
         Ok(dispatched) => dispatched,
         Err(error) => {
-            say(
+            say_failed_undo(
                 progress,
-                &format!(
-                    "step {}  error  {}ms",
-                    row.step_id,
-                    started.elapsed().as_millis()
-                ),
+                row.step_id,
+                started.elapsed().as_millis(),
+                filament_id,
             );
             return Err(error);
         }
     };
     if let Err(error) = dispatched.output {
-        say(
+        if let Some(notice) = route53_drift_notice(
+            row.step_id,
+            filament_id,
+            &handle.resource_ref,
+            &handle.payload,
+            &error_detail(&error),
+        ) {
+            say(progress, &notice);
+            return Err(AdapterError::Execution {
+                adapter_id: handle.adapter_id.clone(),
+                detail: notice,
+            });
+        }
+        say_failed_undo(
             progress,
-            &format!(
-                "step {}  error  {}ms",
-                row.step_id,
-                started.elapsed().as_millis()
-            ),
+            row.step_id,
+            started.elapsed().as_millis(),
+            filament_id,
         );
         return Err(error);
     }
@@ -460,6 +470,67 @@ where
     );
     undone.push(handle);
     Ok(())
+}
+
+/// The halt text for a Route 53 delete Route 53 refused. Other failures,
+/// including a throttle, return `None`.
+fn route53_drift_notice(
+    step_id: u64,
+    filament_id: FilamentId,
+    resource: &str,
+    payload: &Value,
+    detail: &str,
+) -> Option<String> {
+    if !detail.contains("InvalidChangeBatch") {
+        return None;
+    }
+    let records = aws_cli::deleted_dns_records(payload)?;
+    let mut lines = vec![format!(
+        "Unwind halted at step {step_id}: State drift detected on resource {resource}. Upstream state diverged from step snapshot."
+    )];
+    for record in records {
+        let ttl = if record.ttl.is_empty() {
+            String::new()
+        } else {
+            format!(", TTL {}", record.ttl)
+        };
+        lines.push(format!(
+            "Put this record back: name {}, type {}{ttl}, value {}. Do not delete it yourself.",
+            record.name, record.record_type, record.value
+        ));
+    }
+    lines.push(dead_walk_retry(filament_id));
+    Some(lines.join("\n"))
+}
+
+/// Every failed undo names how to retry. The walk is already dead, so a
+/// second unwind is refused until this abort.
+fn say_failed_undo(
+    progress: Option<&Path>,
+    step_id: u64,
+    elapsed_ms: u128,
+    filament_id: FilamentId,
+) {
+    say(progress, &format!("step {step_id}  error  {elapsed_ms}ms"));
+    say(progress, &dead_walk_retry(filament_id));
+}
+
+fn dead_walk_retry(filament_id: FilamentId) -> String {
+    format!(
+        "When the walk is dead, run `parcai unwind {filament_id} --abort`, then run the unwind again."
+    )
+}
+
+fn error_detail(error: &AdapterError) -> String {
+    match error {
+        AdapterError::Execution { detail, .. }
+        | AdapterError::Rejected { detail, .. }
+        | AdapterError::NotApplied { detail, .. }
+        | AdapterError::CredentialExpired { detail, .. }
+        | AdapterError::CompensationNotRecorded { detail }
+        | AdapterError::CompensationUnresolved { detail, .. } => detail.clone(),
+        other => format!("{other:?}"),
+    }
 }
 
 fn say(path: Option<&Path>, line: &str) {

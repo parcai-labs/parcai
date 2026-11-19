@@ -720,6 +720,41 @@ fn an_unwind_whose_inverse_fails_leaves_the_filament_unwinding() {
 }
 
 #[test]
+fn a_failed_inverse_says_how_to_retry_the_dead_walk() {
+    // A failed undo leaves a dead walk, whatever the provider. Setup: one
+    // instance whose terminate is refused. Success: the progress file names
+    // the abort command and the next unwind, and it does not call the
+    // failure drift or tell the developer to restore a DNS record.
+    let (dir, mut log, filament_id, adapter) = open_log("retry-line");
+    let db = dir.join("steps.db");
+    log.ensure_filament(filament_id, "demo", None, None)
+        .unwrap();
+    commit(&mut log, &adapter, filament_id, 1, "provision_aws_ec2");
+    let (open_gate, gate) = std::sync::mpsc::channel();
+    drop(open_gate);
+    let failing = GatedInverses {
+        gate,
+        sent: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        fail: true,
+        entered: None,
+    };
+
+    let failed = unwind_filament(&failing, &mut log, filament_id, UnwindRequest::keep(None));
+    assert!(failed.is_err(), "{failed:?}");
+    let progress = std::fs::read_to_string(parcai::unwind_progress_path(&db, filament_id)).unwrap();
+    assert!(progress.contains("step 1  error"), "{progress}");
+    assert!(
+        progress.contains(&format!(
+            "When the walk is dead, run `parcai unwind {filament_id} --abort`, then run the unwind again."
+        )),
+        "{progress}"
+    );
+    assert!(!progress.contains("State drift"), "{progress}");
+    assert!(!progress.contains("Put this record back"), "{progress}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn abort_finishes_the_undo_in_flight_then_stops_before_the_next() {
     // Owner 2026-11-08: `parcai unwind <id> --abort` is a graceful halt. The
     // request is written to the filament file, and the walk reads it only
@@ -1021,4 +1056,208 @@ fn preview_names_the_pivot_a_repeated_unwind_passes() {
         )
     );
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_rejected_route53_delete_names_the_stored_record_and_how_to_retry() {
+    // Doc §2.13: a Route 53 delete that the provider rejects is state drift.
+    // Setup: one CREATE of an A record, and the inverse DELETE returns
+    // InvalidChangeBatch. Success: the walk stops, names that record's stored
+    // name, type, TTL, and value, and tells the operator to put the record
+    // back, abort the dead walk, and run unwind again. The filament stays
+    // UNWINDING.
+    let dir = std::env::temp_dir().join(format!("drift-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("steps.db");
+    let mut log = ParcaiDb::open(&db).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "aws", None, None).unwrap();
+    let adapter = DriftDns {
+        detail: "InvalidChangeBatch: tried to delete a record whose values do not match".into(),
+    };
+    let create = json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{\"Changes\":[{\"Action\":\"CREATE\",\"ResourceRecordSet\":{\"Name\":\"app.example.com.\",\"Type\":\"A\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"192.0.2.1\"}]}}]}'"});
+    let urn = "aws:route53:Z1";
+    let token = "tok-dns";
+    let args = canonical_json(&create.to_string()).unwrap();
+    let target = ActionTarget {
+        adapter_id: "aws",
+        operation: "call_aws",
+        args: &args,
+        resource_urn: urn,
+    };
+    dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("aws", "call_aws", urn, create),
+        token,
+        Some((
+            StepInsert {
+                filament_id,
+                step_id: StepId::new(1).unwrap(),
+                credential_id: "aws",
+                target: &target,
+                idempotency_token: token,
+                action_hash: "hash-dns",
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap();
+
+    let failed = unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None));
+    assert!(failed.is_err(), "{failed:?}");
+    assert!(log.is_unwinding(filament_id).unwrap());
+    let progress = std::fs::read_to_string(parcai::unwind_progress_path(&db, filament_id)).unwrap();
+    let expected = format!(
+        "Unwind halted at step 1: State drift detected on resource {urn}. Upstream state diverged from step snapshot.\n\
+         Put this record back: name app.example.com., type A, TTL 300, value 192.0.2.1. Do not delete it yourself.\n\
+         When the walk is dead, run `parcai unwind {filament_id} --abort`, then run the unwind again."
+    );
+    assert!(progress.contains(&expected), "{progress}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_throttled_route53_delete_does_not_say_the_record_drifted() {
+    // A throttle is not drift. Setup: the same CREATE, and the inverse fails
+    // with ThrottlingException. Success: the ordinary error, plus how to
+    // retry the dead walk, and no restore instructions.
+    let dir = std::env::temp_dir().join(format!("throttle-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("steps.db");
+    let mut log = ParcaiDb::open(&db).unwrap();
+    let filament_id = FilamentId::new();
+    log.ensure_filament(filament_id, "aws", None, None).unwrap();
+    let adapter = DriftDns {
+        detail: "ThrottlingException: rate exceeded".into(),
+    };
+    let create = json!({"cli_command": "aws route53 change-resource-record-sets --hosted-zone-id Z1 --change-batch '{\"Changes\":[{\"Action\":\"CREATE\",\"ResourceRecordSet\":{\"Name\":\"app.example.com.\",\"Type\":\"A\",\"TTL\":300,\"ResourceRecords\":[{\"Value\":\"192.0.2.1\"}]}}]}'"});
+    let urn = "aws:route53:Z1";
+    let token = "tok-dns";
+    let args = canonical_json(&create.to_string()).unwrap();
+    let target = ActionTarget {
+        adapter_id: "aws",
+        operation: "call_aws",
+        args: &args,
+        resource_urn: urn,
+    };
+    dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new("aws", "call_aws", urn, create),
+        token,
+        Some((
+            StepInsert {
+                filament_id,
+                step_id: StepId::new(1).unwrap(),
+                credential_id: "aws",
+                target: &target,
+                idempotency_token: token,
+                action_hash: "hash-dns",
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap();
+
+    let failed = unwind_filament(&adapter, &mut log, filament_id, UnwindRequest::keep(None));
+    assert!(failed.is_err(), "{failed:?}");
+    let progress = std::fs::read_to_string(parcai::unwind_progress_path(&db, filament_id)).unwrap();
+    assert!(progress.contains("step 1  error"), "{progress}");
+    assert!(
+        progress.contains(&format!(
+            "When the walk is dead, run `parcai unwind {filament_id} --abort`, then run the unwind again."
+        )),
+        "{progress}"
+    );
+    assert!(!progress.contains("State drift"), "{progress}");
+    assert!(!progress.contains("Put this record back"), "{progress}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A Route 53 create whose inverse delete fails with `detail`.
+struct DriftDns {
+    detail: String,
+}
+
+impl ResourceAdapter for DriftDns {
+    fn adapter_id(&self) -> &str {
+        "aws"
+    }
+
+    fn resource_urn(&self, _operation: &str, _args: &Value) -> Result<String, AdapterError> {
+        Ok("aws:route53:Z1".into())
+    }
+
+    fn inject_idempotency_token(
+        &self,
+        _envelope: &mut VerifiedEnvelope,
+    ) -> Result<(), AdapterError> {
+        Ok(())
+    }
+
+    fn execute(&self, envelope: &VerifiedEnvelope) -> Result<Value, AdapterError> {
+        let text = envelope.envelope().payload.to_string();
+        if text.contains("DELETE") {
+            return Err(AdapterError::Execution {
+                adapter_id: "aws".into(),
+                detail: self.detail.clone(),
+            });
+        }
+        Ok(json!({"ChangeInfo": {"Id": "/change/C1"}}))
+    }
+
+    fn verification_probe(&self, envelope: &DispatchEnvelope) -> ProbeResult {
+        ProbeResult::new(ProbeOutcome::Indeterminate, envelope.resource_ref.clone())
+    }
+
+    fn register_compensation(
+        &self,
+        envelope: &DispatchEnvelope,
+    ) -> Result<PendingCompensation, AdapterError> {
+        if parcai::adapters::aws_cli::classify(&envelope.payload)
+            != parcai::adapters::aws_cli::CallClass::CreateRecords
+        {
+            return Err(AdapterError::Irreversible {
+                adapter_id: "aws".into(),
+                operation: envelope.operation.clone(),
+            });
+        }
+        Ok(PendingCompensation {
+            action_token: envelope.idempotency_token().unwrap_or_default().into(),
+            adapter_id: "aws".into(),
+            operation: envelope.operation.clone(),
+            resource_ref: envelope.resource_ref.clone(),
+            inverse_operation: "call_aws".into(),
+            payload: envelope.payload.clone(),
+        })
+    }
+
+    fn resolve_compensation(
+        &self,
+        pending: &PendingCompensation,
+        outcome: &Value,
+    ) -> Result<CompensationHandle, AdapterError> {
+        let Some(payload) = parcai::adapters::aws_cli::inverse_arguments(&pending.payload, outcome)
+        else {
+            return Err(AdapterError::CompensationUnresolved {
+                adapter_id: "aws".into(),
+                operation: pending.operation.clone(),
+                detail: "no delete for this batch".into(),
+            });
+        };
+        Ok(CompensationHandle {
+            handle_id: pending.action_token.clone(),
+            adapter_id: pending.adapter_id.clone(),
+            operation: pending.operation.clone(),
+            resource_ref: pending.resource_ref.clone(),
+            inverse_operation: pending.inverse_operation.clone(),
+            payload,
+            idempotency_token: format!("undo-{}", pending.action_token),
+        })
+    }
 }

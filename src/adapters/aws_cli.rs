@@ -92,6 +92,71 @@ pub fn probe_arguments(arguments: &Value, token: &str) -> Value {
     cli_command(&words)
 }
 
+/// One record set inside a Route 53 `DELETE` batch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub name: String,
+    pub record_type: String,
+    pub ttl: String,
+    pub value: String,
+}
+
+/// Record sets a `change-resource-record-sets` DELETE would remove.
+/// `None` when the arguments are not that command.
+pub fn deleted_dns_records(arguments: &Value) -> Option<Vec<DnsRecord>> {
+    let command = arguments.get("cli_command").and_then(Value::as_str)?;
+    let parsed = Command::parse(command)?;
+    if parsed.service != "route53" || parsed.operation != "change-resource-record-sets" {
+        return None;
+    }
+    let [batch] = parsed.values("--change-batch").try_into().ok()?;
+    let batch: Value = serde_json::from_str(&batch).ok()?;
+    let changes = batch.get("Changes")?.as_array()?;
+    let records = changes
+        .iter()
+        .filter_map(|change| {
+            if change.get("Action").and_then(Value::as_str) != Some("DELETE") {
+                return None;
+            }
+            let set = change.get("ResourceRecordSet")?;
+            let name = set.get("Name").and_then(Value::as_str)?.to_string();
+            let record_type = set.get("Type").and_then(Value::as_str)?.to_string();
+            let ttl = match set.get("TTL") {
+                Some(Value::Number(number)) => number.to_string(),
+                Some(Value::String(text)) => text.clone(),
+                _ => String::new(),
+            };
+            let value = set
+                .get("ResourceRecords")
+                .and_then(Value::as_array)
+                .map(|records| {
+                    records
+                        .iter()
+                        .filter_map(|record| record.get("Value").and_then(Value::as_str))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                })
+                .filter(|value| !value.is_empty())
+                .or_else(|| {
+                    set.pointer("/AliasTarget/DNSName")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })?;
+            Some(DnsRecord {
+                name,
+                record_type,
+                ttl,
+                value,
+            })
+        })
+        .collect::<Vec<_>>();
+    if records.is_empty() {
+        None
+    } else {
+        Some(records)
+    }
+}
+
 /// The `call_aws` arguments that undo an invertible call. For run-instances,
 /// terminate the instances in `response`, the API JSON of run-instances or of
 /// the probe; `None` if it names none. For a Route 53 `CREATE` batch, delete
