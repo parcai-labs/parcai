@@ -3,10 +3,12 @@
 Phase 1 (baseline) calls AWS from Python. You rewind with LangGraph. The
 runtime is not called, so the first instance and DNS record stay.
 
-Phase 2 (kernel) sends `call_aws` to a running `parcai spin`. Before spin,
-set PARCAI_UPSTREAMS to the self-hosted AWS API MCP server
-(`awslabs.aws-api-mcp-server`). A LangGraph rewind still leaves those
-resources. The operator removes them with `parcai unwind`.
+Phase 2 (kernel) sends `call_aws` to a running `parcai spin`, then posts to
+Slack with `slack_send_message`. Before spin, set PARCAI_UPSTREAMS to the
+self-hosted AWS API MCP server (`awslabs.aws-api-mcp-server`), the official
+Slack server, and `parcai tools`. Set SLACK_CHANNEL_ID to the channel to post
+in. A LangGraph rewind still leaves those resources. The operator removes
+them with `parcai unwind`.
 
     python -m vanilla_demo.time_travel_live --phase baseline
     parcai spin                      # terminal 1, stays in the foreground
@@ -32,6 +34,12 @@ def start(cloud: LocalCloud):
     return app, list(app.get_state_history(config))
 
 
+def post_slack(app) -> None:
+    """Run the paused Slack node. This is the kernel phase's third write."""
+    config: RunnableConfig = {"configurable": {"thread_id": "time-travel-trap"}}
+    app.invoke(None, config)
+
+
 def keep_through_step(snapshot) -> int:
     """Map a LangGraph checkpoint onto the runtime step that should remain."""
     nxt = snapshot.next[0] if snapshot.next else ""
@@ -51,8 +59,8 @@ def resume(app, history, index: int, instance_type: str, rewind=None) -> None:
     app.invoke(None, fork)
 
 
-def format_history(history) -> str:
-    lines = ["Paused before Slack. Checkpoints, newest first:"]
+def format_history(history, heading: str = "Paused before Slack. Checkpoints, newest first:") -> str:
+    lines = [heading]
     for index, snapshot in enumerate(history):
         nxt = snapshot.next[0] if snapshot.next else "end"
         instance_type = snapshot.values.get("instance_type", "")
@@ -357,7 +365,17 @@ class McpCloud:
         return name
 
     def notify(self, text: str) -> None:
-        return None
+        import os
+
+        channel = os.environ.get("SLACK_CHANNEL_ID")
+        if not channel:
+            raise RuntimeError("set SLACK_CHANNEL_ID")
+        result = self._tool(
+            "slack_send_message",
+            {"channel_id": channel, "message": text},
+        )
+        if isinstance(result, dict) and result.get("ok") is False:
+            raise RuntimeError(f"slack_send_message failed: {result}")
 
     def observe(self) -> list[str]:
         import os
@@ -477,8 +495,12 @@ def main() -> None:
         kernel = None
     try:
         app, history = start(cloud)
+        heading = "Paused before Slack. Checkpoints, newest first:"
+        if args.phase == "kernel":
+            post_slack(app)
+            heading = "Posted to Slack. The three writes are recorded. Checkpoints, newest first:"
         print(_show(cloud))
-        print(format_history(history))
+        print(format_history(history, heading))
         index = int(input("Checkpoint number: ").strip())
         instance_type = input("Instance type: ").strip()
         resume(app, history, index, instance_type, kernel)

@@ -1782,3 +1782,9 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Tests:** `a_rejected_route53_delete_names_the_stored_record_and_how_to_retry` failed first because the progress file was only `step 1  error`. `a_failed_inverse_says_how_to_retry_the_dead_walk` and `a_throttled_route53_delete_does_not_say_the_record_drifted` failed next because those failures named no retry.
 - **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not edited.
 - **Next code:** the partner demo (code-order item 6). Half a day to a day (estimated).
+
+### [2026-11-19] - Kernel phase posts the Slack write
+- **Owner (14:09 local):** the live script has to post to Slack so the partner walkthrough includes the third write.
+- **Shipped:** `McpCloud.notify` calls `slack_send_message` with `SLACK_CHANNEL_ID` and the text `deployed`. The kernel phase runs that paused node before the checkpoint prompt. The baseline phase still does not post. Unwind of that post is the edit already recorded on `parcai tools`.
+- **Tests:** `test_kernel_slack_posts_through_parcai` failed first because `notify` made no tool call. `pytest -q` in `demos/vanilla` passed, 18 tests. No Rust change. The Google Doc was not edited.
+- **Not done:** the two-minute recording. `PARCAI_UPSTREAMS` still has to list the AWS server, the official Slack server, and `parcai tools`.

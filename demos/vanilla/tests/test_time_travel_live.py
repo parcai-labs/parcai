@@ -67,6 +67,25 @@ def test_reentering_provision_sends_another_call_aws(monkeypatch):
     assert "t3.large" in calls[2][1]["cli_command"]
 
 
+def test_kernel_slack_posts_through_parcai(monkeypatch):
+    # The partner demo's third write is a Slack post through parcai spin.
+    # Setup: a channel id, and a stand-in that records the tool call.
+    # Success: notify sends slack_send_message with that channel and the text.
+    monkeypatch.setenv("SLACK_CHANNEL_ID", "C123")
+    cloud = McpCloud.__new__(McpCloud)
+    calls = []
+
+    def fake_tool(name, arguments):
+        calls.append((name, arguments))
+        return {"ok": True, "channel": "C123", "ts": "1503435956.000247"}
+
+    cloud._tool = fake_tool
+    cloud.notify("deployed")
+    assert calls == [
+        ("slack_send_message", {"channel_id": "C123", "message": "deployed"})
+    ]
+
+
 def test_mcp_cloud_posts_to_a_running_parcai_and_does_not_own_it(monkeypatch):
     # The harness is an MCP client of `parcai spin`; it does not start or stop
     # parcai (owner 2026-11-06). Setup: a local stand-in for parcai's /mcp
