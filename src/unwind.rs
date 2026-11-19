@@ -165,15 +165,48 @@ pub(crate) fn begin(log: &ParcaiDb, filament_id: FilamentId) -> Result<WalkLock,
 }
 
 /// The lock is released when this returns, after the filament file is updated.
+/// Every inverse is sent through `adapter`. A step whose id does not match
+/// that adapter is rejected.
 pub(crate) fn walk<A>(
     adapter: &A,
+    log: &mut ParcaiDb,
+    filament_id: FilamentId,
+    request: UnwindRequest,
+    lock: WalkLock,
+) -> Result<UnwindReport, AdapterError>
+where
+    A: ResourceAdapter + ?Sized,
+{
+    walk_each(
+        |id| {
+            if id == adapter.adapter_id() {
+                Ok(adapter)
+            } else {
+                Err(AdapterError::AdapterMismatch {
+                    envelope: id.to_string(),
+                    adapter: adapter.adapter_id().to_string(),
+                })
+            }
+        },
+        log,
+        filament_id,
+        request,
+        lock,
+    )
+}
+
+/// Same walk, choosing the adapter for each step by its `adapter_id`.
+/// One filament can span any number of upstreams.
+pub(crate) fn walk_each<'a, A, F>(
+    pick: F,
     log: &mut ParcaiDb,
     filament_id: FilamentId,
     request: UnwindRequest,
     _lock: WalkLock,
 ) -> Result<UnwindReport, AdapterError>
 where
-    A: ResourceAdapter + ?Sized,
+    A: ResourceAdapter + ?Sized + 'a,
+    F: Fn(&str) -> Result<&'a A, AdapterError>,
 {
     if let Err(error) = refuse_pending(log, filament_id, &request) {
         // Nothing was undone. Put the filament back to IDLE so the operator
@@ -181,21 +214,22 @@ where
         let _ = log.finish_unwind(filament_id);
         return Err(error);
     }
-    let result = walk_steps(adapter, log, filament_id, request);
+    let result = walk_steps(&pick, log, filament_id, request);
     if result.is_err() {
         let _ = log.abandon_walk(filament_id);
     }
     result
 }
 
-fn walk_steps<A>(
-    adapter: &A,
+fn walk_steps<'a, A, F>(
+    pick: &F,
     log: &mut ParcaiDb,
     filament_id: FilamentId,
     request: UnwindRequest,
 ) -> Result<UnwindReport, AdapterError>
 where
-    A: ResourceAdapter + ?Sized,
+    A: ResourceAdapter + ?Sized + 'a,
+    F: Fn(&str) -> Result<&'a A, AdapterError>,
 {
     let rows = log
         .unwind_rows(filament_id, request.keep_through)
@@ -238,7 +272,7 @@ where
                         place(&row)
                     ),
                 );
-                match probe_unknown(adapter, log, filament_id, &row)? {
+                match probe_unknown(pick, log, filament_id, &row)? {
                     ProbeSettlement::Continue => {
                         say(
                             progress.as_deref(),
@@ -251,7 +285,7 @@ where
                     }
                     ProbeSettlement::Undo(handle) => {
                         undo_one(
-                            adapter,
+                            pick,
                             log,
                             progress.as_deref(),
                             &mut undone,
@@ -309,7 +343,7 @@ where
                     ),
                 );
                 undo_one(
-                    adapter,
+                    pick,
                     log,
                     progress.as_deref(),
                     &mut undone,
@@ -364,8 +398,8 @@ pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
     format!("{state}  undone")
 }
 
-fn undo_one<A>(
-    adapter: &A,
+fn undo_one<'a, A, F>(
+    pick: &F,
     log: &mut ParcaiDb,
     progress: Option<&Path>,
     undone: &mut Vec<CompensationHandle>,
@@ -374,8 +408,10 @@ fn undo_one<A>(
     started: Instant,
 ) -> Result<(), AdapterError>
 where
-    A: ResourceAdapter + ?Sized,
+    A: ResourceAdapter + ?Sized + 'a,
+    F: Fn(&str) -> Result<&'a A, AdapterError>,
 {
+    let adapter = pick(&handle.adapter_id)?;
     let envelope = DispatchEnvelope::new(
         handle.adapter_id.clone(),
         handle.inverse_operation.clone(),
@@ -663,14 +699,15 @@ fn span(start: u64, end: u64) -> String {
     }
 }
 
-fn probe_unknown<A>(
-    adapter: &A,
+fn probe_unknown<'a, A, F>(
+    pick: &F,
     log: &mut ParcaiDb,
     filament_id: FilamentId,
     row: &crate::db::UnwindRow,
 ) -> Result<ProbeSettlement, AdapterError>
 where
-    A: ResourceAdapter + ?Sized,
+    A: ResourceAdapter + ?Sized + 'a,
+    F: Fn(&str) -> Result<&'a A, AdapterError>,
 {
     let step_id =
         StepId::new(row.step_id).ok_or_else(|| AdapterError::CompensationNotRecorded {
@@ -682,6 +719,7 @@ where
         .ok_or_else(|| AdapterError::CompensationNotRecorded {
             detail: format!("step {} is not in the log", row.step_id),
         })?;
+    let adapter = pick(&record.adapter_id)?;
     let args: Value = serde_json::from_str(&record.args_json).unwrap_or(Value::Null);
     let envelope = stamp_idempotency_token(
         DispatchEnvelope::new(

@@ -32,7 +32,7 @@ use crate::dispatch::dispatch;
 use crate::hashing::{
     action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
 };
-use crate::unwind::{begin, walk, UnwindRequest};
+use crate::unwind::{begin, walk_each, UnwindRequest};
 
 /// Stored label prefix for an `X-Parcai-Filament` value that is not a filament id.
 const HEADER_LABEL: &str = "header:";
@@ -1019,15 +1019,19 @@ impl Gateway {
             Ok(false) => return encode_error(&format!("unknown filament {filament_id}")),
             Err(error) => return encode_error(&error.to_string()),
         }
-        let adapter_id = match unwind_adapter_id(&log, filament_id, &request) {
-            Ok(adapter_id) => adapter_id,
+        let credentials = match unwind_credentials(&log, filament_id, &request) {
+            Ok(credentials) => credentials,
             Err(error) => return encode_error(&error),
         };
-        let Some(upstream) = self.proxy.upstream_for_credential(&adapter_id) else {
-            return encode_error(&format!(
-                "no upstream configured for credential {adapter_id}"
-            ));
-        };
+        let mut upstreams = Vec::with_capacity(credentials.len());
+        for adapter_id in &credentials {
+            let Some(upstream) = self.proxy.upstream_for_credential(adapter_id) else {
+                return encode_error(&format!(
+                    "no upstream configured for credential {adapter_id}"
+                ));
+            };
+            upstreams.push((adapter_id.clone(), upstream));
+        }
         let report_path = unwind_report_path(database, filament_id);
         let _ = std::fs::remove_file(&report_path);
         let lock = match begin(&log, filament_id) {
@@ -1037,8 +1041,17 @@ impl Gateway {
         let db_path = database.to_path_buf();
         let forward = Arc::clone(&self.forward);
         thread::spawn(move || {
-            let client = IndexedClient { upstream, forward };
-            let adapter = UpstreamAdapter::new(adapter_id, &client);
+            let adapters: Vec<(String, UpstreamAdapter<IndexedClient>)> = upstreams
+                .into_iter()
+                .map(|(adapter_id, upstream)| {
+                    let client = IndexedClient {
+                        upstream,
+                        forward: Arc::clone(&forward),
+                    };
+                    let adapter = UpstreamAdapter::new(adapter_id.clone(), client);
+                    (adapter_id, adapter)
+                })
+                .collect();
             let mut walked = match ParcaiDb::open(&db_path) {
                 Ok(log) => log,
                 Err(error) => {
@@ -1047,7 +1060,21 @@ impl Gateway {
                     return;
                 }
             };
-            let text = match walk(&adapter, &mut walked, filament_id, request, lock) {
+            let text = match walk_each(
+                |id| {
+                    adapters
+                        .iter()
+                        .find(|(adapter_id, _)| adapter_id == id)
+                        .map(|(_, adapter)| adapter)
+                        .ok_or_else(|| AdapterError::CompensationNotRecorded {
+                            detail: format!("no upstream configured for credential {id}"),
+                        })
+                },
+                &mut walked,
+                filament_id,
+                request,
+                lock,
+            ) {
                 Ok(report) => encode_report(&report),
                 Err(error) => encode_error(&format!("{error:?}")),
             };
@@ -1062,12 +1089,14 @@ impl Gateway {
     }
 }
 
-/// Credential / adapter id for the walk. One upstream only in this slice.
-fn unwind_adapter_id(
+/// Credentials the walk will call. One entry per upstream, however many that is.
+/// A Pivot has no inverse, so it adds none. An empty filament is an error.
+/// A filament with nothing left to send still unwinds (it may only halt).
+fn unwind_credentials(
     log: &ParcaiDb,
     filament_id: FilamentId,
     request: &UnwindRequest,
-) -> Result<String, String> {
+) -> Result<Vec<String>, String> {
     let rows = log
         .unwind_rows(filament_id, request.keep_through)
         .map_err(|error| error.to_string())?;
@@ -1075,21 +1104,29 @@ fn unwind_adapter_id(
     for row in &rows {
         if let Some(handle) = &row.handle {
             ids.insert(handle.adapter_id.clone());
+            continue;
         }
-    }
-    match ids.len() {
-        0 => log
-            .dump_steps()
+        if row.status != "UNKNOWN" {
+            continue;
+        }
+        let step_id = StepId::new(row.step_id)
+            .ok_or_else(|| format!("step {} is not a step id", row.step_id))?;
+        let record = log
+            .get_step(filament_id, step_id)
             .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|step| step.filament_id == filament_id)
-            .map(|step| step.adapter_id)
-            .ok_or_else(|| format!("filament {filament_id} has no steps")),
-        1 => Ok(ids.into_iter().next().expect("one id")),
-        _ => Err(
-            "filament spans multiple upstreams; multi-upstream unwind is not supported yet".into(),
-        ),
+            .ok_or_else(|| format!("step {} is not in the log", row.step_id))?;
+        ids.insert(record.adapter_id);
     }
+    if ids.is_empty()
+        && rows.is_empty()
+        && log
+            .last_step(filament_id)
+            .map_err(|error| error.to_string())?
+            == 0
+    {
+        return Err(format!("filament {filament_id} has no steps"));
+    }
+    Ok(ids.into_iter().collect())
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

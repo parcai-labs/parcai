@@ -7,8 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use parcai::db::{ParcaiDb, StepStatus};
+use parcai::adapter::{DispatchEnvelope, ResourceAdapter};
+use parcai::adapters::upstream::{UpstreamAdapter, UpstreamClient};
+use parcai::db::{ParcaiDb, PolicyOutcome, StepInsert, StepStatus};
+use parcai::dispatch::dispatch;
+use parcai::hashing::{
+    action_hash, canonical_json, idempotency_token, ActionTarget, FilamentId, StepId,
+};
 use parcai::proxy::{spin_control, Gateway, Proxy};
+use parcai::AdapterError;
 use serde_json::{json, Value};
 
 fn temp_db() -> PathBuf {
@@ -378,6 +385,223 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
     assert!(!log.is_unwinding(filament_id).unwrap());
     let _ = std::fs::remove_file(&db_path);
     let _ = std::fs::remove_file(&report_path);
+}
+
+#[test]
+fn unwind_sends_each_inverse_to_the_upstream_that_made_the_write() {
+    // ADR-007, owner 2026-11-18: one filament may write through any number of
+    // upstreams, and unwind still walks newest-first. Setup: three upstreams
+    // and four committed run-instances, with the first upstream used again as
+    // the newest step. The writes go through dispatch, the same record spin
+    // makes; the tool router still keeps one name per tool, so this test does
+    // not send them through the harness. Success: unwind on the spin socket
+    // sends four terminate-instances calls, newest step first, each to the
+    // upstream index that owns that credential, and the filament is IDLE.
+    let db_path = temp_db();
+    let _ = std::fs::remove_file(&db_path);
+    let accounts = ["acct-a.example", "acct-b.example", "acct-c.example"];
+    let mut proxy = Proxy::new();
+    for (index, account) in accounts.iter().enumerate() {
+        proxy.set_credential(index, *account);
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::<(usize, String)>::new()));
+    let seen_forward = Arc::clone(&seen);
+    let gateway = Gateway::new(
+        proxy,
+        Box::new(move |upstream, message| {
+            let request: Value = serde_json::from_str(message).unwrap();
+            let command = request["params"]["arguments"]["cli_command"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            seen_forward.lock().unwrap().push((upstream, command));
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {
+                    "content": [{"type": "text", "text": "{\"TerminatingInstances\":[]}"}],
+                    "isError": false
+                }
+            })
+            .to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let filament_id = FilamentId::new();
+    {
+        let mut log = ParcaiDb::open(&db_path).unwrap();
+        log.ensure_filament(filament_id, accounts[0], None, Some("multi"))
+            .unwrap();
+        // Newest step is acct-a again, so the walk is not "one call per upstream".
+        let plan = [
+            (accounts[0], "i-1"),
+            (accounts[1], "i-2"),
+            (accounts[2], "i-3"),
+            (accounts[0], "i-4"),
+        ];
+        for (account, instance) in plan {
+            commit_instance(&mut log, filament_id, account, instance);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let line = json!({
+        "cmd": "unwind",
+        "filament_id": filament_id.to_string(),
+        "keep_step": Value::Null,
+        "pivots": "halt"
+    })
+    .to_string();
+    let reply: Value = serde_json::from_str(&spin_control(&line, &gateway, &stop)).unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["started"], true, "{reply}");
+
+    let report_path = parcai::proxy::unwind_report_path(&db_path, filament_id);
+    let report = wait_for_report(&report_path);
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(
+        report["undone"].as_array().map(Vec::len),
+        Some(4),
+        "{report}"
+    );
+
+    let forwarded = seen.lock().unwrap();
+    let got: Vec<(usize, &str)> = forwarded
+        .iter()
+        .map(|(upstream, command)| (*upstream, command.as_str()))
+        .collect();
+    assert_eq!(got.len(), 4, "{got:?}");
+    // Newest first: i-4 on acct-a, i-3 on acct-c, i-2 on acct-b, i-1 on acct-a.
+    let expect = [(0, "i-4"), (2, "i-3"), (1, "i-2"), (0, "i-1")];
+    for ((upstream, command), (want_upstream, instance)) in got.iter().zip(expect) {
+        assert_eq!(*upstream, want_upstream, "{command}");
+        assert!(
+            command.contains("terminate-instances") && command.contains(instance),
+            "{command}"
+        );
+    }
+    assert!(!ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .is_unwinding(filament_id)
+        .unwrap());
+    let _ = std::fs::remove_file(&db_path);
+    let _ = std::fs::remove_file(&report_path);
+}
+
+#[test]
+fn unwind_refuses_before_any_inverse_when_one_upstream_is_missing() {
+    // The walk must not undo the upstreams it can reach and then stop.
+    // Setup: writes on three credentials, and parcai spin only has the first
+    // two configured. Success: the reply names the missing credential, no
+    // inverse is sent, and the filament stays IDLE.
+    let db_path = temp_db();
+    let _ = std::fs::remove_file(&db_path);
+    let accounts = ["acct-a.example", "acct-b.example", "acct-c.example"];
+    let mut proxy = Proxy::new();
+    proxy.set_credential(0, accounts[0]);
+    proxy.set_credential(1, accounts[1]);
+    let seen = Arc::new(AtomicUsize::new(0));
+    let seen_forward = Arc::clone(&seen);
+    let gateway = Gateway::new(
+        proxy,
+        Box::new(move |_upstream, message| {
+            seen_forward.fetch_add(1, Ordering::SeqCst);
+            let request: Value = serde_json::from_str(message).unwrap();
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": request["id"],
+                "result": {"content": [{"type": "text", "text": "{}"}], "isError": false}
+            })
+            .to_string())
+        }),
+    )
+    .with_database(&db_path);
+
+    let filament_id = FilamentId::new();
+    {
+        let mut log = ParcaiDb::open(&db_path).unwrap();
+        log.ensure_filament(filament_id, accounts[0], None, Some("multi"))
+            .unwrap();
+        for (account, instance) in accounts.iter().zip(["i-1", "i-2", "i-3"]) {
+            commit_instance(&mut log, filament_id, account, instance);
+        }
+    }
+
+    let stop = AtomicBool::new(false);
+    let line = json!({
+        "cmd": "unwind",
+        "filament_id": filament_id.to_string(),
+        "keep_step": Value::Null,
+        "pivots": "halt"
+    })
+    .to_string();
+    let reply: Value = serde_json::from_str(&spin_control(&line, &gateway, &stop)).unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap_or("");
+    assert!(
+        error.contains("no upstream configured for credential acct-c.example"),
+        "{reply}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    assert!(!ParcaiDb::open_readonly(&db_path)
+        .unwrap()
+        .is_unwinding(filament_id)
+        .unwrap());
+    let _ = std::fs::remove_file(&db_path);
+}
+
+/// One run-instances, recorded the way `parcai spin` records a write.
+fn commit_instance(log: &mut ParcaiDb, filament_id: FilamentId, credential: &str, instance: &str) {
+    struct Body(String);
+    impl UpstreamClient for Body {
+        fn call_tool(&self, _name: &str, _arguments: &Value) -> Result<Value, AdapterError> {
+            Ok(json!({
+                "content": [{"type": "text", "text": self.0}],
+                "isError": false
+            }))
+        }
+    }
+    let body = Body(format!(
+        r#"{{"Instances":[{{"InstanceId":"{instance}"}}]}}"#
+    ));
+    let adapter = UpstreamAdapter::new(credential, &body);
+    let payload = json!({
+        "cli_command": "aws ec2 run-instances --image-id ami-1 --instance-type t3.micro --count 1 --region us-east-1"
+    });
+    let urn = adapter.resource_urn("call_aws", &payload).unwrap();
+    let canonical = canonical_json(&payload.to_string()).unwrap();
+    let step_id = StepId::new(log.last_step(filament_id).unwrap() + 1).unwrap();
+    let target = ActionTarget {
+        adapter_id: credential,
+        operation: "call_aws",
+        args: &canonical,
+        resource_urn: &urn,
+    };
+    let token = idempotency_token(filament_id, step_id, &target);
+    let hash = action_hash(credential, &target);
+    let envelope = DispatchEnvelope::new(credential, "call_aws", urn.clone(), payload);
+    let dispatched = dispatch(
+        &adapter,
+        log,
+        envelope,
+        token.clone(),
+        Some((
+            StepInsert {
+                filament_id,
+                step_id,
+                credential_id: credential,
+                target: &target,
+                idempotency_token: &token,
+                action_hash: &hash,
+                policy_reason: None,
+                duplicate_of: None,
+            },
+            PolicyOutcome::Allowed,
+        )),
+    )
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
 }
 
 fn wait_for_report(path: &std::path::Path) -> Value {

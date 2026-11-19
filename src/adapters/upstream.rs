@@ -15,14 +15,21 @@ pub trait UpstreamClient {
     fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, AdapterError>;
 }
 
-/// One upstream MCP server, named by its [`credential_id`](Self::new).
-pub struct UpstreamAdapter<'a, C: UpstreamClient> {
-    credential_id: String,
-    client: &'a C,
+impl<T: UpstreamClient + ?Sized> UpstreamClient for &T {
+    fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, AdapterError> {
+        <T as UpstreamClient>::call_tool(*self, name, arguments)
+    }
 }
 
-impl<'a, C: UpstreamClient> UpstreamAdapter<'a, C> {
-    pub fn new(credential_id: impl Into<String>, client: &'a C) -> Self {
+/// One upstream MCP server, named by its [`credential_id`](Self::new).
+/// `C` is the client, or a shared reference to one.
+pub struct UpstreamAdapter<C: UpstreamClient> {
+    credential_id: String,
+    client: C,
+}
+
+impl<C: UpstreamClient> UpstreamAdapter<C> {
+    pub fn new(credential_id: impl Into<String>, client: C) -> Self {
         Self {
             credential_id: credential_id.into(),
             client,
@@ -30,7 +37,7 @@ impl<'a, C: UpstreamClient> UpstreamAdapter<'a, C> {
     }
 }
 
-impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<'_, C> {
+impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
     fn adapter_id(&self) -> &str {
         &self.credential_id
     }
