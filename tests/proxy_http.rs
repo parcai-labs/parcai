@@ -16,10 +16,12 @@ use serde_json::{json, Value};
 /// A upstream that answers every forwarded call with the `_meta` it got.
 fn echo_gateway() -> Arc<Gateway> {
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     Arc::new(Gateway::new(
         proxy,
         Box::new(|_upstream, message| {
@@ -136,10 +138,12 @@ fn a_severed_anonymous_filament_refuses_headerless_calls_until_restart() {
     let forwarded = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&forwarded);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     let gateway = Arc::new(Gateway::new(
         proxy,
         Box::new(move |_upstream, message| {
@@ -237,10 +241,12 @@ fn overlapping_headerless_calls_each_after_initialize_share_one_filament() {
     let (entered_tx, entered) = mpsc::channel::<()>();
     let entered_tx = Mutex::new(entered_tx);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     let gateway = Arc::new(Gateway::new(
         proxy,
         Box::new(move |_upstream, message| {
@@ -295,10 +301,12 @@ fn a_shared_traceparent_groups_calls_and_a_header_wins() {
     std::fs::create_dir_all(&dir).unwrap();
     let db_path = dir.join("parcai.db");
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     let gateway = Gateway::new(
         proxy,
         Box::new(|_upstream, message| {
@@ -372,10 +380,12 @@ fn parcai_refuses_tool_calls_on_a_filament_that_is_unwinding() {
     let forwarded = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&forwarded);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "provision_aws_ec2", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     let gateway = Gateway::new(
         proxy,
         Box::new(move |_upstream, message| {

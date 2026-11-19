@@ -5,14 +5,18 @@
 //! unknown tool is refused without a forward.
 
 use parcai::hashing::FilamentId;
-use parcai::proxy::{trace_id_from_meta, FilamentRouter, Proxy, Route, Scope};
+use parcai::proxy::{
+    start_upstreams, trace_id_from_meta, FilamentRouter, Proxy, Route, Scope, Upstream,
+};
 use serde_json::json;
 
 #[test]
 fn parcai_routes_a_tool_to_the_upstream_that_listed_it() {
     let mut proxy = Proxy::new();
-    proxy.learn(0, &[tool("provision_aws_ec2"), tool("create_dns_record")]);
-    proxy.learn(1, &[tool("refund_charge")]);
+    proxy
+        .learn(0, &[tool("provision_aws_ec2"), tool("create_dns_record")])
+        .unwrap();
+    proxy.learn(1, &[tool("refund_charge")]).unwrap();
 
     let listed = proxy
         .handle(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
@@ -58,6 +62,73 @@ fn parcai_routes_a_tool_to_the_upstream_that_listed_it() {
         }
         Route::Forward { .. } => panic!("an unknown tool is not forwarded"),
     }
+}
+
+#[test]
+fn spin_refuses_to_start_when_two_upstreams_list_the_same_tool() {
+    // A harness call goes to the first upstream that listed a tool name, so a
+    // second upstream with that name is silently dropped and unwind later
+    // undoes the wrong account (owner 2026-11-18). Setup: bash and sh each
+    // list call_aws. Success: start fails, and the error names the tool and
+    // both upstreams.
+    const LIST: &str = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"aws","version":"0"}}}' ;;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"call_aws","inputSchema":{"type":"object"}}]}}' ;;
+  esac
+done"#;
+    let entries = vec![
+        Upstream::Local(vec!["/bin/bash".into(), "-c".into(), LIST.into()]),
+        Upstream::Local(vec!["/bin/sh".into(), "-c".into(), LIST.into()]),
+    ];
+    let error = match start_upstreams(entries, |_| None) {
+        Ok(_) => panic!("two upstreams listing call_aws must stop start"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("call_aws"),
+        "the tool name is missing: {error}"
+    );
+    assert!(
+        error.contains("upstream 0 (bash)"),
+        "the first upstream is missing: {error}"
+    );
+    assert!(
+        error.contains("upstream 1 (sh)"),
+        "the second upstream is missing: {error}"
+    );
+}
+
+#[test]
+fn spin_refuses_to_start_when_one_upstream_lists_a_tool_twice() {
+    // One server that lists the same name twice can attach two different
+    // schemas to it, and parcai would keep the first and hide the second
+    // (owner 2026-11-19). Setup: bash lists call_aws twice. Success: start
+    // fails with a sentence that names that one upstream and the tool, and
+    // does not read like two upstreams collided.
+    const LIST: &str = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"aws","version":"0"}}}' ;;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"call_aws","inputSchema":{"type":"object"}},{"name":"call_aws","inputSchema":{"type":"object","properties":{"region":{"type":"string"}}}}]}}' ;;
+  esac
+done"#;
+    let entries = vec![Upstream::Local(vec![
+        "/bin/bash".into(),
+        "-c".into(),
+        LIST.into(),
+    ])];
+    let error = match start_upstreams(entries, |_| None) {
+        Ok(_) => panic!("one upstream listing call_aws twice must stop start"),
+        Err(error) => error,
+    };
+    assert!(
+        error.contains("tool call_aws is listed twice by upstream 0 (bash)"),
+        "the single-upstream sentence is missing: {error}"
+    );
+    assert!(
+        !error.contains("and upstream"),
+        "a repeated name on one upstream must not look like two upstreams: {error}"
+    );
 }
 
 #[test]

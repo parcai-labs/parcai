@@ -63,19 +63,33 @@ impl Proxy {
         Self::default()
     }
 
-    /// Remember tools from one upstream server. The first server to list a
-    /// name keeps it.
-    pub fn learn(&mut self, upstream: usize, tools: &[Value]) {
+    /// Remember tools from one upstream server. A name already owned by a
+    /// different upstream is an error: the harness would otherwise call the
+    /// first server, and unwind would undo that write. A name listed twice by
+    /// this same upstream is a different error: the two entries can carry
+    /// different schemas, and the harness would only see the first.
+    pub fn learn(&mut self, upstream: usize, tools: &[Value]) -> Result<(), String> {
         for tool in tools {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
-            if self.owners.contains_key(name) {
-                continue;
+            if let Some(&owner) = self.owners.get(name) {
+                if owner != upstream {
+                    return Err(format!(
+                        "tool {name} is listed by upstream {owner} ({}) and upstream {upstream} ({})",
+                        self.credential(owner),
+                        self.credential(upstream),
+                    ));
+                }
+                return Err(format!(
+                    "tool {name} is listed twice by upstream {upstream} ({})",
+                    self.credential(upstream),
+                ));
             }
             self.owners.insert(name.to_string(), upstream);
             self.tools.push(tool.clone());
         }
+        Ok(())
     }
 
     /// Set the step-log `credential_id` for `upstream`.
@@ -724,8 +738,8 @@ pub fn start_upstreams(
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
-        proxy.learn(index, &tools);
         proxy.set_credential(index, entry.credential_id());
+        proxy.learn(index, &tools)?;
         upstreams.push(upstream);
     }
     Ok((

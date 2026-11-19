@@ -40,10 +40,12 @@ fn a_tools_call_through_spin_records_a_step_and_stamps_the_token() {
     let db_path = temp_db();
     let _ = std::fs::remove_file(&db_path);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     proxy.set_credential(0, "mcp.example.com");
 
     let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
@@ -119,10 +121,12 @@ fn a_read_is_an_observation_linked_to_the_step_before_it() {
     let db_path = temp_db();
     let _ = std::fs::remove_file(&db_path);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     proxy.set_credential(0, "mcp.example.com");
     let gateway = Gateway::new(
         proxy,
@@ -207,10 +211,12 @@ fn sever_on_the_spin_socket_refuses_later_calls_on_a_named_filament() {
     let db_path = temp_db();
     let _ = std::fs::remove_file(&db_path);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     proxy.set_credential(0, "mcp.example.com");
     let forwarded = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&forwarded);
@@ -293,10 +299,12 @@ fn unwind_on_the_spin_socket_undoes_a_write_through_the_upstream() {
     let db_path = temp_db();
     let _ = std::fs::remove_file(&db_path);
     let mut proxy = Proxy::new();
-    proxy.learn(
-        0,
-        &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
-    );
+    proxy
+        .learn(
+            0,
+            &[json!({"name": "call_aws", "inputSchema": {"type": "object"}})],
+        )
+        .unwrap();
     proxy.set_credential(0, "mcp.example.com");
     let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
     let seen_forward = Arc::clone(&seen);
