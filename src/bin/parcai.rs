@@ -380,7 +380,7 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
         let report = FilamentId::parse(&filament.filament_id)
             .ok()
             .and_then(|id| std::fs::read_to_string(unwind_report_path(database, id)).ok());
-        let outcome = unwind_outcome(&filament.state, report.as_deref());
+        let outcome = unwind_outcome(&filament.state, report.as_deref(), filament.resolved);
         let unwind = outcome
             .strip_prefix(&filament.state)
             .unwrap_or(&outcome)
@@ -408,8 +408,19 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    let Ok(id) = FilamentId::parse(filament_id) else {
+        eprintln!("filament_id is not a runtime id");
+        return ExitCode::from(2);
+    };
     let steps = match log.dump_steps() {
         Ok(steps) => steps,
+        Err(error) => {
+            eprintln!("PARCAI_DB: {error}");
+            return ExitCode::from(1);
+        }
+    };
+    let compensations = match log.compensation_statuses(id) {
+        Ok(compensations) => compensations,
         Err(error) => {
             eprintln!("PARCAI_DB: {error}");
             return ExitCode::from(1);
@@ -420,10 +431,14 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
         .into_iter()
         .filter(|step| step.filament_id.to_string() == filament_id)
     {
+        let status = match compensations.get(&step.step_id.get()).map(String::as_str) {
+            Some("COMPENSATED") => "Undone".to_string(),
+            _ => format!("{:?}", step.status),
+        };
         println!(
-            "{}\t{:?}\t{}\t{}",
+            "{}\t{}\t{}\t{}",
             step.step_id.get(),
-            step.status,
+            status,
             step.operation,
             step.resource_urn
         );

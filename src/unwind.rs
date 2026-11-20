@@ -419,7 +419,10 @@ pub fn unwind_progress_path(database: &Path, filament_id: FilamentId) -> PathBuf
 }
 
 /// One phrase for `parcai filaments` after a walk, or while it is running.
-pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
+/// `resolved` is the number of saved undos that have not run. A finished walk
+/// does not say `undone` while any of those are still waiting. A halt or an
+/// abort still prints, because a halt leaves older undos waiting on purpose.
+pub fn unwind_outcome(state: &str, report: Option<&str>, resolved: i64) -> String {
     if state == "UNWINDING" {
         return "UNWINDING".into();
     }
@@ -441,6 +444,9 @@ pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
     }
     if value.get("ok").and_then(Value::as_bool) == Some(false) {
         return format!("{state}  unwind failed");
+    }
+    if resolved > 0 {
+        return state.to_string();
     }
     format!("{state}  undone")
 }
@@ -1054,14 +1060,18 @@ mod outcome_tests {
         // Setup: the UNWINDING state, and a finished report that halted at a
         // Pivot. Success: the running walk says UNWINDING, and the finished
         // one names the step and that it has no undo.
-        assert_eq!(unwind_outcome("UNWINDING", None), "UNWINDING");
+        assert_eq!(unwind_outcome("UNWINDING", None, 0), "UNWINDING");
         let report = r#"{"ok":true,"undone":[],"halted_at":3,"aborted":false,"notice":null}"#;
         assert_eq!(
-            unwind_outcome("IDLE", Some(report)),
+            unwind_outcome("IDLE", Some(report), 1),
             "IDLE  halted at step 3 (Pivot, no undo)"
         );
         let unknown = r#"{"ok":true,"halted_at":2,"aborted":false,"notice":"Run `parcai resolve abc 2 --committed`"}"#;
-        assert!(unwind_outcome("IDLE", Some(unknown)).contains("unknown"));
+        assert!(unwind_outcome("IDLE", Some(unknown), 0).contains("unknown"));
+        let finished =
+            r#"{"ok":true,"undone":["call_aws"],"halted_at":null,"aborted":false,"notice":null}"#;
+        assert_eq!(unwind_outcome("IDLE", Some(finished), 1), "IDLE");
+        assert_eq!(unwind_outcome("IDLE", Some(finished), 0), "IDLE  undone");
     }
 }
 

@@ -1824,6 +1824,28 @@ impl ParcaiDb {
         Ok(out)
     }
 
+    /// Compensation status for each step that has one. `COMPENSATED` means the
+    /// undo has run. `RESOLVED` means it is saved and waiting.
+    pub fn compensation_statuses(
+        &self,
+        filament_id: FilamentId,
+    ) -> Result<BTreeMap<u64, String>, DbError> {
+        let file = self.file(filament_id)?;
+        let mut stmt =
+            file.prepare("SELECT step_id, status FROM compensations WHERE step_id IS NOT NULL")?;
+        let mut out = BTreeMap::new();
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (step_id, status) = row?;
+            if step_id > 0 {
+                out.insert(step_id as u64, status);
+            }
+        }
+        Ok(out)
+    }
+
     /// Aggregate summary of would-have-blocked steps for operator review before switching to Enforcing (Debt-020).
     pub fn would_have_blocked_report(&self) -> Result<Vec<WouldHaveBlockedSummary>, DbError> {
         let mut counts: BTreeMap<(String, String, String), i64> = BTreeMap::new();

@@ -1827,3 +1827,9 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Shipped:** `parcai unwind` notes the progress file before it asks `parcai spin` to start, and prints only bytes from this walk. A replaced file is read from the start. Bytes appended past the old length on the same file are this walk.
 - **Test:** `a_second_unwind_does_not_replay_the_previous_log` failed first because `ProgressCursor` did not exist.
 - **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
+
+### [2026-11-19] - undone means nothing is left to undo
+- **Owner:** `parcai filaments` kept saying `undone` after the same filament was used again, while `resolved` was still above 0. `parcai trace` said `Committed` for steps whose undo had already run.
+- **Shipped:** the unwind column stays blank while any saved undo has not run. A halt or an abort still prints. `parcai trace` says `Undone` for a step whose compensation is `COMPENSATED`. A step whose undo is saved and waiting stays `Committed`. The step row itself is not rewritten.
+- **Tests:** `filaments_hides_undone_while_an_undo_is_still_waiting` failed first because the column still said `undone` with `resolved` 1. `trace_says_undone_for_a_step_whose_undo_has_run` failed first because both steps said `Committed`.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.

@@ -294,6 +294,128 @@ fn filaments_shows_a_pivot_halt_after_the_walk() {
 }
 
 #[test]
+fn filaments_hides_undone_while_an_undo_is_still_waiting() {
+    // "undone" was the last report, so a filament used again still said undone
+    // while new effects were live. Setup: one saved undo that has not run, and
+    // a finished unwind report. Success: the unwind column is blank. After that
+    // undo runs, the column says undone.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    std::fs::write(
+        unwind_report_path(&database, filament_id),
+        r#"{"ok":true,"undone":["call_aws"],"halted_at":null,"aborted":false,"notice":null}"#,
+    )
+    .unwrap();
+    let waiting = filaments_stdout(&database);
+    let row = waiting
+        .lines()
+        .find(|line| line.starts_with(&filament_id.to_string()))
+        .expect(&waiting);
+    let unwind = row.split('\t').nth(2).unwrap_or("missing");
+    assert!(unwind.is_empty(), "{waiting}");
+
+    ParcaiDb::open(&database)
+        .unwrap()
+        .mark_compensated("tok-1")
+        .unwrap();
+    let done = filaments_stdout(&database);
+    let row = done
+        .lines()
+        .find(|line| line.starts_with(&filament_id.to_string()))
+        .expect(&done);
+    assert_eq!(row.split('\t').nth(2), Some("undone"), "{done}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_says_undone_for_a_step_whose_undo_has_run() {
+    // The step row stays COMMITTED after a rollback. The undo is a separate
+    // row, so `parcai trace` kept saying Committed. Setup: step 1's undo has
+    // run, and step 2's undo is saved and waiting. Success: step 1 says Undone
+    // and step 2 says Committed.
+    let dir = temp_dir();
+    let database = dir.join("parcai.db");
+    let filament_id = seed_undoable_step(&database);
+    let mut log = ParcaiDb::open(&database).unwrap();
+    log.mark_compensated("tok-1").unwrap();
+    let args = canonical_json("{}").unwrap();
+    let target = ActionTarget {
+        adapter_id: "mcp.example.com",
+        operation: "slack_send_message",
+        args: &args,
+        resource_urn: "mcp.slack.com:slack_send_message",
+    };
+    let step_two = StepId::new(2).unwrap();
+    log.record_pending_step(
+        StepInsert {
+            filament_id,
+            step_id: step_two,
+            credential_id: "mcp.example.com",
+            target: &target,
+            idempotency_token: "tok-2",
+            action_hash: "hash-2",
+            policy_reason: None,
+            duplicate_of: None,
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    log.record_pending(&PendingCompensation {
+        action_token: "tok-2".into(),
+        adapter_id: "mcp.example.com".into(),
+        operation: "slack_send_message".into(),
+        resource_ref: "mcp.slack.com:slack_send_message".into(),
+        inverse_operation: "parcai_slack_edit_message".into(),
+        payload: json!({}),
+    })
+    .unwrap();
+    log.resolve(CompensationHandle {
+        handle_id: "tok-2".into(),
+        adapter_id: "mcp.example.com".into(),
+        operation: "slack_send_message".into(),
+        resource_ref: "mcp.slack.com:slack_send_message".into(),
+        inverse_operation: "parcai_slack_edit_message".into(),
+        payload: json!({"text": "rolled back"}),
+        idempotency_token: "undo-tok-2".into(),
+    })
+    .unwrap();
+    log.commit_step(filament_id, step_two, &json!({"ok": true}))
+        .unwrap();
+    drop(log);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["trace", &filament_id.to_string()])
+        .env("PARCAI_DB", &database)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    let step_one = stdout
+        .lines()
+        .find(|line| line.starts_with("1\t"))
+        .expect(&stdout);
+    let step_two = stdout
+        .lines()
+        .find(|line| line.starts_with("2\t"))
+        .expect(&stdout);
+    assert!(step_one.contains("Undone"), "{stdout}");
+    assert!(step_two.contains("Committed"), "{stdout}");
+    assert!(!step_two.contains("Undone"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn filaments_stdout(database: &std::path::Path) -> String {
+    let output = Command::new(env!("CARGO_BIN_EXE_parcai"))
+        .args(["filaments"])
+        .env("PARCAI_DB", database)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
 fn trace_follow_prints_lines_from_a_running_unwind() {
     // Owner 2026-11-13: `parcai trace --follow` re-enters a live unwind.
     // Setup: the filament is UNWINDING, then a progress line and a finished
