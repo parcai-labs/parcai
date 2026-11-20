@@ -1803,3 +1803,8 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Test:** `a_slack_send_nested_in_message_context_still_records_the_edit` failed first with "slack post named no channel and ts to edit".
 - **Does not rewrite** filament `01a1f64a-f321-74b7-9d20-de2bf69b4aef`. Its EC2 instance and Slack post stay until removed by hand. The running `parcai spin` must be restarted on a binary built after this change before the next kernel run.
 - **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
+
+### [2026-11-19] - Slack post names the instance and the DNS record
+- **Shipped:** the graph's Slack node no longer posts `deployed`. The text names the instance type, instance id, private IP, and the DNS name `create_dns` returned. When `AWS_REGION` is set it adds the EC2 console link. When `AWS_HOSTED_ZONE_ID` is set it adds the Route 53 record-list link. The Route 53 console host is `us-east-1` because that console is global.
+- **Test:** `test_the_slack_post_names_the_instance_and_its_dns` failed first because the post was the word `deployed`. `pytest -q` in `demos/vanilla` passed, 20 tests. No Rust change.
+- **Pushed earlier this session:** `163eb04` saves the EC2 and Slack undos from the live reply shapes.

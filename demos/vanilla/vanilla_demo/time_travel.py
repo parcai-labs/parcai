@@ -42,8 +42,39 @@ class DeployState(TypedDict, total=False):
     instance_type: str
     instance_id: str
     private_ip: str
+    dns_name: str
     log: list[str]
     external: list[str]
+
+
+def deploy_message(state: DeployState) -> str:
+    """The Slack post for one deploy. Links appear when the live env is set."""
+    import os
+
+    instance_type = state.get("instance_type", "")
+    instance_id = state.get("instance_id", "")
+    private_ip = state.get("private_ip", "")
+    dns_name = state.get("dns_name", "")
+    lines = [
+        f"Deployed {instance_type} {instance_id}.",
+        f"Private IP {private_ip}.",
+        f"DNS {dns_name}.",
+    ]
+    region = os.environ.get("AWS_REGION", "")
+    if region and instance_id:
+        lines.append(
+            "EC2: "
+            f"https://{region}.console.aws.amazon.com/ec2/home?region={region}"
+            f"#InstanceDetails:instanceId={instance_id}"
+        )
+    zone_id = os.environ.get("AWS_HOSTED_ZONE_ID", "")
+    if zone_id:
+        lines.append(
+            "Route 53: "
+            "https://us-east-1.console.aws.amazon.com/route53/v2/hostedzones"
+            f"#ListRecordSets/{zone_id}"
+        )
+    return "\n".join(lines)
 
 
 class LocalCloud:
@@ -186,11 +217,17 @@ def _build(cloud: LocalCloud | RuntimeCloud, *, server_checkpointer: bool = Fals
         }
 
     def dns(state: DeployState) -> DeployState:
-        cloud.create_dns(_require(state, "instance_id"), _require(state, "private_ip"))
-        return {"log": state.get("log", []) + ["dns"], "external": _external(cloud)}
+        dns_name = cloud.create_dns(
+            _require(state, "instance_id"), _require(state, "private_ip")
+        )
+        return {
+            "dns_name": dns_name,
+            "log": state.get("log", []) + ["dns"],
+            "external": _external(cloud),
+        }
 
     def slack(state: DeployState) -> DeployState:
-        cloud.notify("deployed")
+        cloud.notify(deploy_message(state))
         return {"log": state.get("log", []) + ["slack"], "external": _external(cloud)}
 
     graph = StateGraph(DeployState)
