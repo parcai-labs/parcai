@@ -67,6 +67,45 @@ def test_reentering_provision_sends_another_call_aws(monkeypatch):
     assert "t3.large" in calls[2][1]["cli_command"]
 
 
+def test_kernel_reads_the_instance_from_as_json(monkeypatch):
+    # The live AWS API MCP server (2026-11-19) nests the EC2 body as a string
+    # at result[0].response.as_json. Setup: one run-instances reply in that
+    # envelope, and the AWS names provision reads. Success: provision returns
+    # the instance id and private IP from inside that string.
+    monkeypatch.setenv("AWS_REGION", "us-east-2")
+    monkeypatch.setenv("AWS_AMI", "ami-1")
+    cloud = McpCloud.__new__(McpCloud)
+    cloud.seen_ec2 = []
+    from vanilla_demo.time_travel_live import ReplayGuard
+
+    cloud.guard = ReplayGuard(None)
+    body = {
+        "result": [
+            {
+                "response": {
+                    "as_json": json.dumps(
+                        {
+                            "Instances": [
+                                {
+                                    "InstanceId": "i-live",
+                                    "PrivateIpAddress": "172.31.46.58",
+                                }
+                            ]
+                        }
+                    )
+                }
+            }
+        ]
+    }
+
+    def fake_tool(name, arguments):
+        assert name == "call_aws"
+        return body
+
+    cloud._tool = fake_tool
+    assert cloud.provision("t3.micro") == ("i-live", "172.31.46.58")
+
+
 def test_kernel_slack_posts_through_parcai(monkeypatch):
     # The partner demo's third write is a Slack post through parcai spin.
     # Setup: a channel id, and a stand-in that records the tool call.

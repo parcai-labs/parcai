@@ -121,6 +121,46 @@ fn a_wrapped_call_aws_response_still_names_the_instance_to_terminate() {
 }
 
 #[test]
+fn a_call_aws_result_list_as_json_still_names_the_instance_to_terminate() {
+    // The AWS API MCP server now returns the EC2 body as a string at
+    // result[0].response.as_json (seen live 2026-11-19). Setup: one
+    // run-instances tool result in that envelope. Success: dispatch's output
+    // is the EC2 body, and the undo terminates the instance it names.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"result\":[{\"response\":{\"as_json\":\"{\\\"Instances\\\":[{\\\"InstanceId\\\":\\\"i-live\\\"}]}\"}}]}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let envelope = DispatchEnvelope::new(
+        "mcp.example",
+        "call_aws",
+        "aws:us-west-2:ec2",
+        run_instances(),
+    );
+    let dispatched = dispatch(&adapter, &mut log, envelope, "tok-as-json", None).unwrap();
+    let output = dispatched.output.expect("run-instances applied");
+    assert_eq!(output["Instances"][0]["InstanceId"], "i-live");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!("{:?}", dispatched.compensation);
+    };
+    assert!(
+        handle.payload["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("terminate-instances --instance-ids i-live"),
+        "{:?}",
+        handle.payload
+    );
+}
+
+#[test]
 fn a_call_aws_create_dns_batch_registers_a_delete_of_the_same_records() {
     // Owner 2026-11-08: Route 53 CREATE is invertible by DELETE of the same
     // record sets; UPSERT is a Pivot. Setup: a CREATE batch of one A record.
@@ -244,6 +284,52 @@ fn a_slack_send_records_an_edit_on_the_parcai_tools_server() {
     assert_eq!(handle.inverse_operation, "parcai_slack_edit_message");
     assert_eq!(handle.payload["channel"], "C123");
     assert_eq!(handle.payload["ts"], "1503435956.000247");
+    assert_eq!(
+        handle.payload["text"],
+        "This message was rolled back by Parcai."
+    );
+}
+
+#[test]
+fn a_slack_send_nested_in_message_context_still_records_the_edit() {
+    // The official Slack MCP server (seen live 2026-11-19) returns the post
+    // under message_context, with message_ts instead of ts. Setup: one
+    // slack_send_message whose tool result has that shape. Success: the undo
+    // is still parcai_slack_edit_message on credential parcai, using that
+    // channel and timestamp.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"message_context\":{\"channel_id\":\"C0CK9DULNTX\",\"message_ts\":\"1795133486.030939\"},\"message_link\":\"https://parcai.slack.com/archives/C0CK9DULNTX/p1795133486030939\"}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.slack.com", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "mcp.slack.com",
+            "slack_send_message",
+            "mcp.slack.com:slack_send_message",
+            json!({"channel_id": "C0CK9DULNTX", "message": "deployed"}),
+        ),
+        "tok-slack-live",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!("{:?}", dispatched.compensation);
+    };
+    assert_eq!(handle.adapter_id, "parcai");
+    assert_eq!(handle.inverse_operation, "parcai_slack_edit_message");
+    assert_eq!(handle.payload["channel"], "C0CK9DULNTX");
+    assert_eq!(handle.payload["ts"], "1795133486.030939");
     assert_eq!(
         handle.payload["text"],
         "This message was rolled back by Parcai."

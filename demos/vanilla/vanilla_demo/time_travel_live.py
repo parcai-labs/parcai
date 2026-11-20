@@ -223,18 +223,28 @@ class BotoCloud:
 def _aws_api(payload: dict) -> dict:
     """The EC2 or Route 53 body inside a call_aws result.
 
-    Parcai forwards the API JSON. The AWS API MCP server also nests that JSON
-    as a string at response.json.
+    Parcai forwards the API JSON. Older AWS API MCP servers nest that JSON as
+    a string at response.json. The 2026-11-19 server nests it at
+    result[0].response.as_json.
     """
-    response = payload.get("response")
-    if isinstance(response, dict) and "json" in response:
-        raw = response["json"]
-        if isinstance(raw, str):
-            parsed = json.loads(raw)
-            if isinstance(parsed, dict):
-                return parsed
-        if isinstance(raw, dict):
-            return raw
+    bodies = [payload]
+    result = payload.get("result")
+    if isinstance(result, list) and result and isinstance(result[0], dict):
+        bodies.insert(0, result[0])
+    for body in bodies:
+        response = body.get("response")
+        if not isinstance(response, dict):
+            continue
+        for key in ("as_json", "json"):
+            if key not in response:
+                continue
+            raw = response[key]
+            if isinstance(raw, str):
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    return parsed
+            if isinstance(raw, dict):
+                return raw
     return payload
 
 

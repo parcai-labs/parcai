@@ -308,10 +308,17 @@ fn provider_body(adapter_id: &str, result: &Value) -> Result<Value, AdapterError
     ))
 }
 
-/// The AWS API MCP server returns the service body as a JSON string at
-/// `response.json`. Other tools return their body at the top level.
+/// The AWS API MCP server returns the service body as a JSON string. Older
+/// builds put it at `response.json`. The 2026-11-19 server puts it at
+/// `result[0].response.as_json`. Other tools return their body at the top level.
 fn unwrap_response_json(value: Value) -> Value {
-    let Some(raw) = value.pointer("/response/json") else {
+    let candidates = [
+        value.pointer("/result/0/response/as_json"),
+        value.pointer("/result/0/response/json"),
+        value.pointer("/response/as_json"),
+        value.pointer("/response/json"),
+    ];
+    let Some(raw) = candidates.into_iter().flatten().next() else {
         return value;
     };
     match raw {
@@ -340,8 +347,10 @@ fn has_instances(state: &Value) -> bool {
 }
 
 /// Arguments for `parcai_slack_edit_message`. Channel and ts come from the
-/// post result (`chat.postMessage` returns both). The request's `channel_id`
-/// fills in when the result names only a ts.
+/// post result. `chat.postMessage` puts them at the top. The official Slack
+/// MCP server puts them in `message_context` as `channel_id` and `message_ts`
+/// (seen live 2026-11-19). The request's `channel_id` fills in when the
+/// result names only a ts.
 fn slack_edit_arguments(request: &Value, outcome: &Value, token: &str) -> Option<Value> {
     let channel = text_field(outcome, "channel")
         .or_else(|| text_field(outcome, "channel_id"))
@@ -357,7 +366,15 @@ fn slack_edit_arguments(request: &Value, outcome: &Value, token: &str) -> Option
 }
 
 fn text_field(value: &Value, name: &str) -> Option<String> {
-    value.get(name).and_then(Value::as_str).map(str::to_string)
+    value
+        .get(name)
+        .and_then(Value::as_str)
+        .or_else(|| {
+            value
+                .pointer(&format!("/message_context/{name}"))
+                .and_then(Value::as_str)
+        })
+        .map(str::to_string)
 }
 
 fn first_command(arguments: &Value) -> Option<&str> {

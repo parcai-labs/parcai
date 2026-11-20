@@ -1788,3 +1788,18 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Shipped:** `McpCloud.notify` calls `slack_send_message` with `SLACK_CHANNEL_ID` and the text `deployed`. The kernel phase runs that paused node before the checkpoint prompt. The baseline phase still does not post. Unwind of that post is the edit already recorded on `parcai tools`.
 - **Tests:** `test_kernel_slack_posts_through_parcai` failed first because `notify` made no tool call. `pytest -q` in `demos/vanilla` passed, 18 tests. No Rust change. The Google Doc was not edited.
 - **Not done:** the two-minute recording. `PARCAI_UPSTREAMS` still has to list the AWS server, the official Slack server, and `parcai tools`.
+
+### [2026-11-19] - call_aws replies nested at result[0].response.as_json
+- **Seen live:** `awslabs.aws-api-mcp-server` returned the EC2 body as a string at `result[0].response.as_json`. The demo script and Parcai both looked for `response.json`, so `provision` raised "run-instances returned no instance" after the instance existed, and the undo row stayed `PENDING` because the stored body had no top-level `Instances`.
+- **Shipped:** both parsers also read `result[0].response.as_json` (and `result[0].response.json`, and a top-level `response.as_json`). The older `response.json` path stays. A later `run-instances` stores the EC2 body, so its undo is `terminate-instances`. The kernel script then sees the instance id and private IP.
+- **Tests:** `a_call_aws_result_list_as_json_still_names_the_instance_to_terminate` failed first because the instance id was null. `test_kernel_reads_the_instance_from_as_json` failed first with "run-instances returned no instance".
+- **Does not rewrite** filament `01a1f633-4000-758b-8b88-667e60633827`. Instance `i-005a4b9269843e76f` still has to be terminated by hand. The running `parcai spin` is the old binary until it is rebuilt and restarted.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `pytest -q` in `demos/vanilla` passed, 19 tests. The Google Doc was not re-read this turn; the comparison earlier today still stands (`revisionId` `AHj4eMRrK_eDYZWEnGkVXAa7o4W79IIQAOZz67yOGXJZ0LZGhOVV_vFT4jfCy93kShf3PSaxuQJRTiW9fjx3RhHFsEXuelHD0nEvUMR0Ulw`).
+- **Next code, unchanged:** the partner demo recording (code-order item 6).
+
+### [2026-11-19] - Slack post timestamp inside message_context
+- **Seen live:** `slack_send_message` on the official server returned `message_context.channel_id` and `message_context.message_ts`, plus `message_link`. The edit builder only read a top-level `ts`, so the compensation stayed `PENDING` and `parcai unwind --all` had no Slack edit to send. The same filament's EC2 undo was missing because that `parcai spin` was still the binary from before the `as_json` unwrap. Route 53's delete was saved from the create request and was the only undo the walk ran.
+- **Shipped:** `text_field` also reads `message_context.<name>`. A post result in the live shape resolves to `parcai_slack_edit_message` on credential `parcai`. The top-level `channel` and `ts` path stays.
+- **Test:** `a_slack_send_nested_in_message_context_still_records_the_edit` failed first with "slack post named no channel and ts to edit".
+- **Does not rewrite** filament `01a1f64a-f321-74b7-9d20-de2bf69b4aef`. Its EC2 instance and Slack post stay until removed by hand. The running `parcai spin` must be restarted on a binary built after this change before the next kernel run.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
