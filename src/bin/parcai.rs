@@ -3,6 +3,7 @@
 
 use std::env;
 use std::io::{self, BufRead, BufReader, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,8 +17,8 @@ use parcai::hashing::FilamentId;
 use parcai::proxy::{spin_socket_path, unwind_report_path};
 use parcai::tools::{serve, SlackWeb};
 use parcai::{
-    confirmed, plan_unwind, unwind_outcome, unwind_progress_path, AbortOutcome, CliCommand,
-    OperatorResolution, ParcaiDb, StepId,
+    confirmed, plan_unwind, unwind_close, unwind_outcome, unwind_progress_path, AbortOutcome,
+    CliCommand, OperatorResolution, ParcaiDb, ProgressCursor, StepId,
 };
 
 fn main() -> ExitCode {
@@ -452,6 +453,10 @@ fn follow_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
             if let Some(next) = new_progress(&progress_path, &mut shown) {
                 print!("{next}");
             }
+            if let Ok(text) = std::fs::read_to_string(&report_path) {
+                let progress = std::fs::read_to_string(&progress_path).unwrap_or_default();
+                println!("{}", unwind_close(&text, &progress));
+            }
             return ExitCode::SUCCESS;
         }
         if !running && !report_path.exists() && saw_line {
@@ -467,6 +472,14 @@ fn follow_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
         println!("No unwind is running for {filament_id}.");
     }
     ExitCode::SUCCESS
+}
+
+/// Lines written since `cursor` was created. The file that was already there
+/// belongs to the previous walk.
+fn fresh_progress(path: &std::path::Path, cursor: &mut ProgressCursor) -> Option<String> {
+    let meta = std::fs::metadata(path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
+    cursor.take(meta.ino(), &text)
 }
 
 /// Bytes appended to the progress file since `shown`.
@@ -493,6 +506,10 @@ fn send_unwind(
         eprintln!("filament_id is not a runtime id");
         return ExitCode::from(2);
     };
+    let progress_path = unwind_progress_path(database, id);
+    let baseline = std::fs::metadata(&progress_path)
+        .ok()
+        .map(|meta| (meta.ino(), meta.len() as usize));
     let reply = match ask_spin(
         database,
         &encode_control(&ControlCommand::Unwind {
@@ -520,12 +537,16 @@ fn send_unwind(
         );
         return ExitCode::SUCCESS;
     }
-    wait_for_unwind(database, filament_id)
+    wait_for_unwind(database, filament_id, baseline)
 }
 
 /// Wait until the background walk writes its report. Ctrl-C aborts the walk.
 /// A line `d` or `detach` returns and leaves the walk running.
-fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
+fn wait_for_unwind(
+    database: &std::path::Path,
+    filament_id: &str,
+    baseline: Option<(u64, usize)>,
+) -> ExitCode {
     println!("Ctrl-C aborts the unwind. Type d and press Enter to leave it running.");
     let _ = io::stdout().flush();
     let leave = Arc::new(AtomicBool::new(false));
@@ -565,7 +586,8 @@ fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
     };
     let report_path = unwind_report_path(database, id);
     let progress_path = unwind_progress_path(database, id);
-    let mut shown = 0usize;
+    let (inode, len) = baseline.unwrap_or((0, 0));
+    let mut cursor = ProgressCursor::after((inode != 0).then_some(inode), len);
     loop {
         if leave.load(Ordering::SeqCst) {
             println!(
@@ -576,15 +598,16 @@ fn wait_for_unwind(database: &std::path::Path, filament_id: &str) -> ExitCode {
         if abort.load(Ordering::SeqCst) {
             return abort_unwind(database, filament_id);
         }
-        if let Some(next) = new_progress(&progress_path, &mut shown) {
+        if let Some(next) = fresh_progress(&progress_path, &mut cursor) {
             print!("{next}");
             let _ = io::stdout().flush();
         }
         if let Ok(text) = std::fs::read_to_string(&report_path) {
-            if let Some(next) = new_progress(&progress_path, &mut shown) {
+            if let Some(next) = fresh_progress(&progress_path, &mut cursor) {
                 print!("{next}");
             }
-            println!("{text}");
+            let progress = std::fs::read_to_string(&progress_path).unwrap_or_default();
+            println!("{}", unwind_close(&text, &progress));
             return if text.contains("\"ok\":false") {
                 ExitCode::from(1)
             } else {

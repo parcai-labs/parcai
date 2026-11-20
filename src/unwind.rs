@@ -363,6 +363,53 @@ where
     })
 }
 
+/// Where `parcai unwind` last read the progress file. `after` records the
+/// file that was already there, so a later walk on the same filament does not
+/// print that walk again. A replaced file is read from the start. Bytes
+/// appended past `len` on the same file are this walk.
+pub struct ProgressCursor {
+    baseline_inode: Option<u64>,
+    baseline_len: usize,
+    inode: Option<u64>,
+    shown: usize,
+    primed: bool,
+}
+
+impl ProgressCursor {
+    pub fn after(inode: Option<u64>, len: usize) -> Self {
+        Self {
+            baseline_inode: inode,
+            baseline_len: len,
+            inode: None,
+            shown: 0,
+            primed: false,
+        }
+    }
+
+    /// New text since the baseline. The baseline file's existing bytes are
+    /// skipped. A different inode is a new walk and is returned from the start.
+    pub fn take(&mut self, inode: u64, text: &str) -> Option<String> {
+        if !self.primed {
+            self.primed = true;
+            self.inode = Some(inode);
+            self.shown = if self.baseline_inode == Some(inode) {
+                self.baseline_len.min(text.len())
+            } else {
+                0
+            };
+        } else if self.inode != Some(inode) || text.len() < self.shown {
+            self.inode = Some(inode);
+            self.shown = 0;
+        }
+        if text.len() == self.shown {
+            return None;
+        }
+        let next = text[self.shown..].to_string();
+        self.shown = text.len();
+        Some(next)
+    }
+}
+
 /// Live unwind lines, beside the step log. `trace --follow` reads this file.
 pub fn unwind_progress_path(database: &Path, filament_id: FilamentId) -> PathBuf {
     database
@@ -396,6 +443,139 @@ pub fn unwind_outcome(state: &str, report: Option<&str>) -> String {
         return format!("{state}  unwind failed");
     }
     format!("{state}  undone")
+}
+
+/// The closing lines `parcai unwind` prints. The JSON report stays on disk.
+/// Times are the sum of the undo calls, read from the progress lines.
+pub fn unwind_close(report: &str, progress: &str) -> String {
+    let value: Value = serde_json::from_str(report).unwrap_or(Value::Null);
+    let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
+    let aborted = value
+        .get("aborted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let halted_at = value.get("halted_at").and_then(Value::as_u64);
+    let steps = undone_from_progress(progress);
+    let total: u128 = steps.iter().map(|step| step.ms).sum();
+    let count = steps.len();
+    let noun = if count == 1 { "step" } else { "steps" };
+    let span = format_duration(total);
+    let header = if aborted {
+        format!("Aborted. Unwound {count} {noun} in {span}.")
+    } else if let Some(step) = halted_at {
+        format!("Halted at step {step}. Unwound {count} {noun} in {span}.")
+    } else if !ok {
+        let reason = value
+            .get("error")
+            .and_then(Value::as_str)
+            .map(failure_reason)
+            .unwrap_or_default();
+        if reason.is_empty() {
+            format!(
+                "Unwind failed. Unwound {count} {noun} in {span}. The filament is still UNWINDING."
+            )
+        } else {
+            format!(
+                "Unwind failed: {reason}. Unwound {count} {noun} in {span}. The filament is still UNWINDING."
+            )
+        }
+    } else {
+        format!("Finished. Unwound {count} {noun} in {span}.")
+    };
+    let mut lines = vec![String::new(), header];
+    if !steps.is_empty() {
+        lines.push(String::new());
+        for step in steps {
+            lines.push(format!("  {}  {:<24}{}ms", step.id, step.phrase, step.ms));
+        }
+    }
+    lines.join("\n")
+}
+
+struct ClosedStep {
+    id: u64,
+    phrase: String,
+    ms: u128,
+}
+
+/// Successful undos, newest first, as the progress file recorded them.
+fn undone_from_progress(progress: &str) -> Vec<ClosedStep> {
+    let mut pending: Option<(u64, String)> = None;
+    let mut steps = Vec::new();
+    for line in progress.lines() {
+        let Some(rest) = line.strip_prefix("step ") else {
+            continue;
+        };
+        let Some((id, body)) = rest.split_once("  ") else {
+            continue;
+        };
+        let Ok(id) = id.trim().parse::<u64>() else {
+            continue;
+        };
+        let body = body.trim_start();
+        if let Some(after) = body.strip_prefix("undo") {
+            let after = after.trim_start();
+            if let Some((_, inverse)) = after.split_once(" -> ") {
+                let name = inverse.split("   ").next().unwrap_or("").trim();
+                pending = Some((id, undo_phrase(name)));
+            }
+            continue;
+        }
+        if let Some(after) = body.strip_prefix("ok") {
+            let after = after.trim_start();
+            if after.contains("not applied") {
+                pending = None;
+                continue;
+            }
+            let Some(ms) = after
+                .strip_suffix("ms")
+                .and_then(|text| text.trim().parse().ok())
+            else {
+                pending = None;
+                continue;
+            };
+            if let Some((pending_id, phrase)) = pending.take() {
+                if pending_id == id {
+                    steps.push(ClosedStep { id, phrase, ms });
+                }
+            }
+        } else {
+            pending = None;
+        }
+    }
+    steps
+}
+
+fn undo_phrase(inverse: &str) -> String {
+    match inverse {
+        "parcai_slack_edit_message" => "Slack message edited".to_string(),
+        "terminate-instances" => "EC2 instance terminated".to_string(),
+        "change-resource-record-sets" => "DNS record deleted".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn format_duration(ms: u128) -> String {
+    if ms < 1000 {
+        return format!("{ms}ms");
+    }
+    let tenths = (ms + 50) / 100;
+    format!("{}.{}s", tenths / 10, tenths % 10)
+}
+
+/// `AdapterError`'s debug text hides the provider sentence behind `detail`.
+fn failure_reason(error: &str) -> String {
+    const MARKER: &str = "detail: \"";
+    if let Some(start) = error.find(MARKER) {
+        let rest = &error[start + MARKER.len()..];
+        if let Some(end) = rest.find('"') {
+            return rest[..end].to_string();
+        }
+    }
+    if error.contains('{') {
+        return String::new();
+    }
+    error.to_string()
 }
 
 fn undo_one<'a, A, F>(
@@ -882,5 +1062,143 @@ mod outcome_tests {
         );
         let unknown = r#"{"ok":true,"halted_at":2,"aborted":false,"notice":"Run `parcai resolve abc 2 --committed`"}"#;
         assert!(unwind_outcome("IDLE", Some(unknown)).contains("unknown"));
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::unwind_close;
+
+    const THREE: &str = "\
+step 3  undo   slack_send_message -> parcai_slack_edit_message   mcp.slack.com:slack_send_message
+step 3  ok     366ms
+step 2  undo   call_aws -> change-resource-record-sets   uvx:route53:default
+step 2  ok     522ms
+step 1  undo   call_aws -> terminate-instances   uvx:ec2:us-east-2
+step 1  ok     906ms
+";
+
+    #[test]
+    fn a_finished_walk_names_each_undo_and_the_total_time() {
+        // The closing line of `parcai unwind` was the machine report, so two
+        // call_aws undos looked the same and a finished walk did not say it
+        // finished. Setup: the three live lines from filament 01a1f67b and
+        // that report. Success: English names the Slack edit, the DNS delete,
+        // and the EC2 terminate, sums their times to 1.8s, and does not print
+        // the JSON.
+        let report = r#"{"ok":true,"undone":["parcai_slack_edit_message","call_aws","call_aws"],"halted_at":null,"aborted":false,"notice":null}"#;
+        let close = unwind_close(report, THREE);
+        assert_eq!(
+            close,
+            "
+Finished. Unwound 3 steps in 1.8s.
+
+  3  Slack message edited    366ms
+  2  DNS record deleted      522ms
+  1  EC2 instance terminated 906ms"
+        );
+        assert!(!close.contains("\"ok\""));
+    }
+
+    #[test]
+    fn a_pivot_halt_names_the_step_and_what_was_already_undone() {
+        // A Pivot stops the walk and the filament returns to IDLE. Setup: the
+        // Slack edit finished in 366ms, then step 2 halted. Success: the close
+        // names that halt and the one undo, and does not say the filament is
+        // still unwinding.
+        let progress = "\
+step 3  undo   slack_send_message -> parcai_slack_edit_message   mcp.slack.com:slack_send_message
+step 3  ok     366ms
+step 2  halt   Pivot  no undo   urn
+";
+        let report = r#"{"ok":true,"undone":["parcai_slack_edit_message"],"halted_at":2,"aborted":false,"notice":null}"#;
+        assert_eq!(
+            unwind_close(report, progress),
+            "
+Halted at step 2. Unwound 1 step in 366ms.
+
+  3  Slack message edited    366ms"
+        );
+    }
+
+    #[test]
+    fn an_abort_names_how_far_the_walk_got() {
+        // Abort stops between steps. The filament returns to IDLE. Setup: two
+        // undos, 366ms and 522ms, then an abort. Success: the close says
+        // aborted and sums those two calls to 888ms.
+        let progress = "\
+step 3  undo   slack_send_message -> parcai_slack_edit_message   mcp.slack.com:slack_send_message
+step 3  ok     366ms
+step 2  undo   call_aws -> change-resource-record-sets   uvx:route53:default
+step 2  ok     522ms
+";
+        let report = r#"{"ok":true,"undone":["parcai_slack_edit_message","call_aws"],"halted_at":null,"aborted":true,"notice":null}"#;
+        assert_eq!(
+            unwind_close(report, progress),
+            "
+Aborted. Unwound 2 steps in 888ms.
+
+  3  Slack message edited    366ms
+  2  DNS record deleted      522ms"
+        );
+    }
+
+    #[test]
+    fn a_failed_undo_stays_unwinding_and_names_what_succeeded() {
+        // A rejected undo leaves the filament UNWINDING. The retry sentence
+        // is already on the step lines. Setup: the Slack edit succeeded, then
+        // terminate-instances failed. Success: the close counts only the edit,
+        // says the walk failed, and says the filament is still unwinding.
+        let progress = "\
+step 3  undo   slack_send_message -> parcai_slack_edit_message   mcp.slack.com:slack_send_message
+step 3  ok     366ms
+step 1  undo   call_aws -> terminate-instances   uvx:ec2:us-east-2
+step 1  error  100ms
+When the walk is dead, run `parcai unwind x --abort`, then run the unwind again.
+";
+        let report =
+            r#"{"ok":false,"error":"Execution { adapter_id: \"uvx\", detail: \"AccessDenied\" }"}"#;
+        assert_eq!(
+            unwind_close(report, progress),
+            "\nUnwind failed: AccessDenied. Unwound 1 step in 366ms. The filament is still UNWINDING.\n\n  3  Slack message edited    366ms"
+        );
+    }
+}
+
+#[cfg(test)]
+mod progress_cursor_tests {
+    use super::ProgressCursor;
+
+    #[test]
+    fn a_second_unwind_does_not_replay_the_previous_log() {
+        // The progress file is one file per filament, so a second unwind on
+        // the same filament used to print the previous walk before its own
+        // steps. Setup: the file still holds steps 1-3, then this walk
+        // replaces it with steps 4-6. Success: steps 1-3 are not returned,
+        // and steps 4-6 are.
+        let old = "step 3\nstep 2\nstep 1\n";
+        let mut cursor = ProgressCursor::after(Some(1), old.len());
+        assert_eq!(cursor.take(1, old), None);
+        let next = cursor
+            .take(2, "step 6\nstep 5\nstep 4\n")
+            .expect("the new walk");
+        assert!(!next.contains("step 1"), "{next}");
+        assert_eq!(next, "step 6\nstep 5\nstep 4\n");
+        let more = cursor
+            .take(2, "step 6\nstep 5\nstep 4\nstep 4  ok\n")
+            .expect("only the new line");
+        assert_eq!(more, "step 4  ok\n");
+
+        // The new file can already be in place before the first read.
+        let mut late = ProgressCursor::after(Some(1), old.len());
+        assert_eq!(
+            late.take(2, "step 6\nstep 5\nstep 4\n").as_deref(),
+            Some("step 6\nstep 5\nstep 4\n")
+        );
+
+        // Or this walk can append to the same file before the first read.
+        let mut appended = ProgressCursor::after(Some(1), old.len());
+        let both = format!("{old}step 6\n");
+        assert_eq!(appended.take(1, &both).as_deref(), Some("step 6\n"));
     }
 }

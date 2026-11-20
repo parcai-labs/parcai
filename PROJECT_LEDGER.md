@@ -1815,3 +1815,15 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Tests:** `a_structured_call_aws_result_still_names_the_instance_to_terminate` failed first because the instance id was null. `a_lost_run_instances_whose_probe_is_structured_still_terminates` failed first because dispatch made 3 calls. The older text-only `as_json` and `response.json` tests stayed green.
 - **Does not rewrite** filament `01a1f66e`. Its unwind already edited the Slack post and deleted the DNS record. Instance `i-02554fb747a5881f3` was terminated by hand after that unwind. `target/debug/parcai` was rebuilt at 17:01 local. The next kernel run, filament `01a1f67b-b7da-75a9-9dea-d91c96b24b0c`, saved `terminate-instances` for `i-0c62c2c8c1d4c8ff9`, and `parcai unwind --all` sent the Slack edit, the Route 53 delete, and that terminate.
 - **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
+
+### [2026-11-19] - unwind close is a sentence
+- **Owner:** the finished walk ended by printing the JSON report on the next line after the last step. Two `call_aws` undos looked the same, and the line did not say whether the walk halted or how long the undos took.
+- **Shipped:** `parcai unwind` and `parcai trace --follow` print a blank line, then a close. A finished walk names the count and the sum of the undo calls, then each undo: Slack message edited, DNS record deleted, EC2 instance terminated. A Pivot halt names the step. An abort names how far the walk got. A failed undo names the reason and says the filament is still `UNWINDING`. The JSON file beside the step log is unchanged. `parcai filaments` still reads that file.
+- **Tests:** `a_finished_walk_names_each_undo_and_the_total_time` failed first because `unwind_close` did not exist. The halt, abort, and failed-undo closes are the three tests beside it.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
+
+### [2026-11-19] - a second unwind does not replay the previous log
+- **Seen live:** unwinding `01a1f67b-b7da-75a9-9dea-d91c96b24b0c` again printed steps 1–3 from the first walk, then steps 4–6. The progress file is one file per filament, and `parcai unwind` printed what was already in it before this walk replaced the file. The close itself listed only steps 4–6.
+- **Shipped:** `parcai unwind` notes the progress file before it asks `parcai spin` to start, and prints only bytes from this walk. A replaced file is read from the start. Bytes appended past the old length on the same file are this walk.
+- **Test:** `a_second_unwind_does_not_replay_the_previous_log` failed first because `ProgressCursor` did not exist.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
