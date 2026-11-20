@@ -198,7 +198,8 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
                 idempotency_token: format!("undo-{}", pending.action_token),
             });
         }
-        let Some(inverse) = aws_cli::inverse_arguments(&pending.payload, outcome) else {
+        let outcome = unwrap_response_json(outcome.clone());
+        let Some(inverse) = aws_cli::inverse_arguments(&pending.payload, &outcome) else {
             return Err(AdapterError::CompensationUnresolved {
                 adapter_id: self.credential_id.clone(),
                 operation: pending.operation.clone(),
@@ -294,7 +295,9 @@ fn provider_body(adapter_id: &str, result: &Value) -> Result<Value, AdapterError
         return Err(classify_provider_error(adapter_id, detail));
     }
     if let Some(structured) = result.get("structuredContent") {
-        return Ok(structured.clone());
+        // call_aws returns a list. FastMCP stores that list here as
+        // {"result": [...]} and the EC2 body stays inside as_json until unwrapped.
+        return Ok(unwrap_response_json(structured.clone()));
     }
     let text = result
         .pointer("/content/0/text")

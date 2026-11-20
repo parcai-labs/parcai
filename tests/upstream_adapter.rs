@@ -161,6 +161,115 @@ fn a_call_aws_result_list_as_json_still_names_the_instance_to_terminate() {
 }
 
 #[test]
+fn a_structured_call_aws_result_still_names_the_instance_to_terminate() {
+    // call_aws returns a list. FastMCP puts that list in structuredContent
+    // as {"result": [...]} and also in the text (seen live 2026-11-19, filament
+    // 01a1f66e). The instance id is a string at result[0].response.as_json.
+    // Setup: one run-instances tool result in that shape, with structuredContent
+    // present. Success: dispatch's output is the EC2 body, and the undo
+    // terminates the instance it names.
+    let body = json!({
+        "result": [{
+            "cli_command": "aws ec2 run-instances --image-id ami-1 --instance-type t3.micro --count 1 --region us-west-2",
+            "response": {
+                "as_json": "{\"Instances\":[{\"InstanceId\":\"i-structured\"}]}",
+                "error": null,
+                "status_code": 200
+            }
+        }]
+    });
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": body.to_string()
+            }],
+            "structuredContent": body,
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let envelope = DispatchEnvelope::new(
+        "mcp.example",
+        "call_aws",
+        "aws:us-west-2:ec2",
+        run_instances(),
+    );
+    let dispatched = dispatch(&adapter, &mut log, envelope, "tok-structured", None).unwrap();
+    let output = dispatched.output.expect("run-instances applied");
+    assert_eq!(output["Instances"][0]["InstanceId"], "i-structured");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!("{:?}", dispatched.compensation);
+    };
+    assert!(
+        handle.payload["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("terminate-instances --instance-ids i-structured"),
+        "{:?}",
+        handle.payload
+    );
+}
+
+#[test]
+fn a_lost_run_instances_whose_probe_is_structured_still_terminates() {
+    // The same live envelope can come back from the describe-instances probe
+    // after a lost run-instances. Setup: the execute drops, the probe returns
+    // Reservations inside structuredContent.result[0].response.as_json, and a
+    // third reply is waiting if dispatch sends run-instances again. Success:
+    // one execute and one probe, and the undo terminates the probed instance.
+    let probe_body = json!({
+        "result": [{
+            "response": {
+                "as_json": "{\"Reservations\":[{\"Instances\":[{\"InstanceId\":\"i-probed\"}]}]}"
+            }
+        }]
+    });
+    let lost = Err(AdapterError::Execution {
+        adapter_id: "mcp.example".into(),
+        detail: "connection reset".into(),
+    });
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![
+            lost,
+            Ok(json!({
+                "content": [{"type": "text", "text": probe_body.to_string()}],
+                "structuredContent": probe_body,
+                "isError": false
+            })),
+            Ok(json!({
+                "content": [{"type": "text", "text": "{\"Instances\":[{\"InstanceId\":\"i-other\"}]}"}],
+                "isError": false
+            })),
+        ]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.example", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let envelope = DispatchEnvelope::new(
+        "mcp.example",
+        "call_aws",
+        "aws:us-west-2:ec2",
+        run_instances(),
+    );
+    let dispatched = dispatch(&adapter, &mut log, envelope, "tok-probe", None).unwrap();
+    assert_eq!(upstream.calls.lock().unwrap().len(), 2);
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!("{:?}", dispatched.compensation);
+    };
+    assert!(
+        handle.payload["cli_command"]
+            .as_str()
+            .unwrap()
+            .contains("terminate-instances --instance-ids i-probed"),
+        "{:?}",
+        handle.payload
+    );
+}
+
+#[test]
 fn a_call_aws_create_dns_batch_registers_a_delete_of_the_same_records() {
     // Owner 2026-11-08: Route 53 CREATE is invertible by DELETE of the same
     // record sets; UPSERT is a Pivot. Setup: a CREATE batch of one A record.
