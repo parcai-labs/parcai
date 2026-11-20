@@ -192,6 +192,53 @@ pub fn sever_preview(filament_id: &str, now: bool) -> String {
     }
 }
 
+/// One line per row. Each column is as wide as its widest cell, including the
+/// header, and two spaces separate columns. A short header stays above a long
+/// value, and a blank cell keeps the columns after it in place.
+pub fn format_columns(headers: &[&str], rows: &[Vec<String>]) -> String {
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|header| header.chars().count())
+        .collect();
+    for row in rows {
+        for (index, cell) in row.iter().enumerate() {
+            if let Some(width) = widths.get_mut(index) {
+                *width = (*width).max(cell.chars().count());
+            }
+        }
+    }
+    let mut out = String::new();
+    write_column_row(
+        &mut out,
+        &headers
+            .iter()
+            .map(|header| (*header).to_string())
+            .collect::<Vec<_>>(),
+        &widths,
+    );
+    for row in rows {
+        write_column_row(&mut out, row, &widths);
+    }
+    out
+}
+
+fn write_column_row(out: &mut String, cells: &[String], widths: &[usize]) {
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            out.push_str("  ");
+        }
+        out.push_str(cell);
+        if index + 1 != cells.len() {
+            let width = widths.get(index).copied().unwrap_or(0);
+            let pad = width.saturating_sub(cell.chars().count());
+            for _ in 0..pad {
+                out.push(' ');
+            }
+        }
+    }
+    out.push('\n');
+}
+
 /// The line `sever --now` prints after the latch. Every id is a PENDING step.
 pub fn unknown_steps_line(steps: &[u64]) -> String {
     if steps.is_empty() {
@@ -871,5 +918,37 @@ mod tests {
         assert!(confirmed("Y\n"));
         assert!(!confirmed("n"));
         assert!(!confirmed(""));
+    }
+
+    #[test]
+    fn columns_line_up_when_a_value_is_wider_than_its_header() {
+        // `parcai filaments` separated columns with tabs, so a UUID pushed
+        // state and every later value off the header. Setup: a long id, a
+        // blank unwind cell, and a timestamp wider than "created". Success:
+        // each value starts in the same column as its header.
+        let text = format_columns(
+            &["filament_id", "state", "unwind", "created"],
+            &[vec![
+                "01a1f67b-b7da-75a9-9dea-d91c96b24b0c".into(),
+                "IDLE".into(),
+                String::new(),
+                "1700000000000".into(),
+            ]],
+        );
+        let mut lines = text.lines();
+        let header = lines.next().expect(&text);
+        let row = lines.next().expect(&text);
+        let at = |name: &str| {
+            header
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} missing:\n{text}"))
+        };
+        assert!(
+            row.starts_with("01a1f67b-b7da-75a9-9dea-d91c96b24b0c"),
+            "{text}"
+        );
+        assert!(row[at("state")..].starts_with("IDLE"), "{text}");
+        assert!(row[at("unwind")..].starts_with(' '), "{text}");
+        assert!(row[at("created")..].starts_with("1700000000000"), "{text}");
     }
 }

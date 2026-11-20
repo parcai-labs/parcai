@@ -308,23 +308,28 @@ fn filaments_hides_undone_while_an_undo_is_still_waiting() {
     )
     .unwrap();
     let waiting = filaments_stdout(&database);
+    let header = waiting.lines().next().expect(&waiting);
     let row = waiting
         .lines()
         .find(|line| line.starts_with(&filament_id.to_string()))
         .expect(&waiting);
-    let unwind = row.split('\t').nth(2).unwrap_or("missing");
-    assert!(unwind.is_empty(), "{waiting}");
+    assert!(cell_under(header, row, "unwind").is_empty(), "{waiting}");
+    assert!(
+        row[header.find("state").expect(&waiting)..].starts_with("IDLE"),
+        "{waiting}"
+    );
 
     ParcaiDb::open(&database)
         .unwrap()
         .mark_compensated("tok-1")
         .unwrap();
     let done = filaments_stdout(&database);
+    let header = done.lines().next().expect(&done);
     let row = done
         .lines()
         .find(|line| line.starts_with(&filament_id.to_string()))
         .expect(&done);
-    assert_eq!(row.split('\t').nth(2), Some("undone"), "{done}");
+    assert_eq!(cell_under(header, row, "unwind"), "undone", "{done}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -333,7 +338,7 @@ fn trace_says_undone_for_a_step_whose_undo_has_run() {
     // The step row stays COMMITTED after a rollback. The undo is a separate
     // row, so `parcai trace` kept saying Committed. Setup: step 1's undo has
     // run, and step 2's undo is saved and waiting. Success: step 1 says Undone
-    // and step 2 says Committed.
+    // and step 2 says Committed, each under the status header.
     let dir = temp_dir();
     let database = dir.join("parcai.db");
     let filament_id = seed_undoable_step(&database);
@@ -391,18 +396,36 @@ fn trace_says_undone_for_a_step_whose_undo_has_run() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{stdout}");
+    let header = stdout.lines().next().expect(&stdout);
     let step_one = stdout
         .lines()
-        .find(|line| line.starts_with("1\t"))
+        .find(|line| line.split_whitespace().next() == Some("1"))
         .expect(&stdout);
     let step_two = stdout
         .lines()
-        .find(|line| line.starts_with("2\t"))
+        .find(|line| line.split_whitespace().next() == Some("2"))
         .expect(&stdout);
-    assert!(step_one.contains("Undone"), "{stdout}");
-    assert!(step_two.contains("Committed"), "{stdout}");
-    assert!(!step_two.contains("Undone"), "{stdout}");
+    let status_at = header.find("status").expect(&stdout);
+    assert!(step_one[status_at..].starts_with("Undone"), "{stdout}");
+    assert!(step_two[status_at..].starts_with("Committed"), "{stdout}");
+    let operation_at = header.find("operation").expect(&stdout);
+    assert!(
+        step_two[operation_at..].starts_with("slack_send_message"),
+        "{stdout}"
+    );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn cell_under<'a>(header: &str, row: &'a str, name: &str) -> &'a str {
+    let start = header
+        .find(name)
+        .unwrap_or_else(|| panic!("{name} missing in {header}"));
+    let after = start + name.len();
+    let end = header[after..]
+        .find(|c: char| !c.is_whitespace())
+        .map(|offset| after + offset)
+        .unwrap_or(row.len());
+    row.get(start..end.min(row.len())).unwrap_or("").trim()
 }
 
 fn filaments_stdout(database: &std::path::Path) -> String {

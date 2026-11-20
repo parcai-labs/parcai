@@ -1833,3 +1833,9 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 - **Shipped:** the unwind column stays blank while any saved undo has not run. A halt or an abort still prints. `parcai trace` says `Undone` for a step whose compensation is `COMPENSATED`. A step whose undo is saved and waiting stays `Committed`. The step row itself is not rewritten.
 - **Tests:** `filaments_hides_undone_while_an_undo_is_still_waiting` failed first because the column still said `undone` with `resolved` 1. `trace_says_undone_for_a_step_whose_undo_has_run` failed first because both steps said `Committed`.
 - **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.
+
+### [2026-11-19] - filament and trace columns line up
+- **Owner:** `parcai filaments` separated columns with tabs. `filament_id` is shorter than a UUID, so state and every later value sat under the wrong header. `parcai trace` had the same gap once `Committed` was wider than `status`.
+- **Shipped:** both listings pad each column to its widest cell, header included, with two spaces between columns. A blank unwind cell keeps the columns after it in place. The per-step unwind log is unchanged; it has no header row.
+- **Test:** `columns_line_up_when_a_value_is_wider_than_its_header` failed first because `format_columns` did not exist.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands. No scope disagreement: this is how the two listings are printed.

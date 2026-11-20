@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use parcai::cli::{help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome};
+use parcai::cli::{
+    format_columns, help_text, parse_cli, sever_preview, unknown_steps_line, ResolveOutcome,
+};
 use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::{spin_socket_path, unwind_report_path};
@@ -373,9 +375,7 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    println!(
-        "filament_id\tstate\tunwind\tcreated\tlast_active\tresolved\tcompensated\tirreversible"
-    );
+    let mut rows = Vec::new();
     for filament in filaments {
         let report = FilamentId::parse(&filament.filament_id)
             .ok()
@@ -385,18 +385,33 @@ fn print_filaments(database: &std::path::Path) -> ExitCode {
             .strip_prefix(&filament.state)
             .unwrap_or(&outcome)
             .trim();
-        println!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        rows.push(vec![
             filament.filament_id,
             filament.state,
-            unwind,
-            filament.created_at,
-            filament.last_active_at,
-            filament.resolved,
-            filament.compensated,
-            filament.irreversible
-        );
+            unwind.to_string(),
+            filament.created_at.to_string(),
+            filament.last_active_at.to_string(),
+            filament.resolved.to_string(),
+            filament.compensated.to_string(),
+            filament.irreversible.to_string(),
+        ]);
     }
+    print!(
+        "{}",
+        format_columns(
+            &[
+                "filament_id",
+                "state",
+                "unwind",
+                "created",
+                "last_active",
+                "resolved",
+                "compensated",
+                "irreversible",
+            ],
+            &rows,
+        )
+    );
     ExitCode::SUCCESS
 }
 
@@ -426,7 +441,7 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    println!("step\tstatus\toperation\tresource");
+    let mut rows = Vec::new();
     for step in steps
         .into_iter()
         .filter(|step| step.filament_id.to_string() == filament_id)
@@ -435,14 +450,17 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
             Some("COMPENSATED") => "Undone".to_string(),
             _ => format!("{:?}", step.status),
         };
-        println!(
-            "{}\t{}\t{}\t{}",
-            step.step_id.get(),
+        rows.push(vec![
+            step.step_id.get().to_string(),
             status,
             step.operation,
-            step.resource_urn
-        );
+            step.resource_urn,
+        ]);
     }
+    print!(
+        "{}",
+        format_columns(&["step", "status", "operation", "resource"], &rows)
+    );
     ExitCode::SUCCESS
 }
 
