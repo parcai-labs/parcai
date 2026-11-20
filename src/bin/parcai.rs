@@ -447,7 +447,7 @@ fn print_trace(database: &std::path::Path, filament_id: &str) -> ExitCode {
         .filter(|step| step.filament_id.to_string() == filament_id)
     {
         let status = match compensations.get(&step.step_id.get()).map(String::as_str) {
-            Some("COMPENSATED") => "Undone".to_string(),
+            Some("COMPENSATED") => "Unwound".to_string(),
             _ => format!("{:?}", step.status),
         };
         rows.push(vec![

@@ -1844,3 +1844,9 @@ Log each session on the local calendar date. Work done before 06:00 local time i
 ### [2026-11-19] - splitting the long files stays post-MVP
 - **Owner (18:14 local):** leave `src/db.rs`, `src/proxy.rs`, and `src/unwind.rs` alone until a change in one of them is hard to review. Asked whether that split is MVP or post-MVP, and leaned post-MVP.
 - **Logged:** post-MVP. Counts that day, from `wc`: 2,787, 1,519, and 1,214 lines. A rewind is correct without the split. No code change. The Google Doc was not re-read; the comparison earlier today still stands.
+
+### [2026-11-19] - the printed word is unwound
+- **Owner (18:19 local):** the filaments unwind column should say `unwound`, and a trace step whose undo has run should say `Unwound`. `Committed` stays. `yes` and `done` were set aside because that column also prints a halt and an abort.
+- **Shipped:** both printed words changed. The JSON report field stays `undone`. A blank unwind column while a saved undo is waiting is unchanged.
+- **Tests:** `filaments_outcome_names_a_running_walk_and_a_pivot_halt` failed first because the phrase was still `IDLE  undone`. `filaments_hides_undone_while_an_undo_is_still_waiting` failed first with the column `undone`. `trace_says_undone_for_a_step_whose_undo_has_run` failed first because the status was `Undone`.
+- **Preflight:** `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test` passed. `demos/vanilla` was not changed. The Google Doc was not re-read this turn; the comparison earlier today still stands.

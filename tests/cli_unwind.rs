@@ -295,10 +295,10 @@ fn filaments_shows_a_pivot_halt_after_the_walk() {
 
 #[test]
 fn filaments_hides_undone_while_an_undo_is_still_waiting() {
-    // "undone" was the last report, so a filament used again still said undone
-    // while new effects were live. Setup: one saved undo that has not run, and
-    // a finished unwind report. Success: the unwind column is blank. After that
-    // undo runs, the column says undone.
+    // "unwound" was the last report, so a filament used again still said
+    // unwound while new effects were live. Setup: one saved undo that has not
+    // run, and a finished unwind report. Success: the unwind column is blank.
+    // After that undo runs, the column says unwound.
     let dir = temp_dir();
     let database = dir.join("parcai.db");
     let filament_id = seed_undoable_step(&database);
@@ -329,7 +329,7 @@ fn filaments_hides_undone_while_an_undo_is_still_waiting() {
         .lines()
         .find(|line| line.starts_with(&filament_id.to_string()))
         .expect(&done);
-    assert_eq!(cell_under(header, row, "unwind"), "undone", "{done}");
+    assert_eq!(cell_under(header, row, "unwind"), "unwound", "{done}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -337,7 +337,7 @@ fn filaments_hides_undone_while_an_undo_is_still_waiting() {
 fn trace_says_undone_for_a_step_whose_undo_has_run() {
     // The step row stays COMMITTED after a rollback. The undo is a separate
     // row, so `parcai trace` kept saying Committed. Setup: step 1's undo has
-    // run, and step 2's undo is saved and waiting. Success: step 1 says Undone
+    // run, and step 2's undo is saved and waiting. Success: step 1 says Unwound
     // and step 2 says Committed, each under the status header.
     let dir = temp_dir();
     let database = dir.join("parcai.db");
@@ -406,7 +406,7 @@ fn trace_says_undone_for_a_step_whose_undo_has_run() {
         .find(|line| line.split_whitespace().next() == Some("2"))
         .expect(&stdout);
     let status_at = header.find("status").expect(&stdout);
-    assert!(step_one[status_at..].starts_with("Undone"), "{stdout}");
+    assert!(step_one[status_at..].starts_with("Unwound"), "{stdout}");
     assert!(step_two[status_at..].starts_with("Committed"), "{stdout}");
     let operation_at = header.find("operation").expect(&stdout);
     assert!(

@@ -420,7 +420,7 @@ pub fn unwind_progress_path(database: &Path, filament_id: FilamentId) -> PathBuf
 
 /// One phrase for `parcai filaments` after a walk, or while it is running.
 /// `resolved` is the number of saved undos that have not run. A finished walk
-/// does not say `undone` while any of those are still waiting. A halt or an
+/// does not say `unwound` while any of those are still waiting. A halt or an
 /// abort still prints, because a halt leaves older undos waiting on purpose.
 pub fn unwind_outcome(state: &str, report: Option<&str>, resolved: i64) -> String {
     if state == "UNWINDING" {
@@ -448,7 +448,7 @@ pub fn unwind_outcome(state: &str, report: Option<&str>, resolved: i64) -> Strin
     if resolved > 0 {
         return state.to_string();
     }
-    format!("{state}  undone")
+    format!("{state}  unwound")
 }
 
 /// The closing lines `parcai unwind` prints. The JSON report stays on disk.
@@ -1071,7 +1071,7 @@ mod outcome_tests {
         let finished =
             r#"{"ok":true,"undone":["call_aws"],"halted_at":null,"aborted":false,"notice":null}"#;
         assert_eq!(unwind_outcome("IDLE", Some(finished), 1), "IDLE");
-        assert_eq!(unwind_outcome("IDLE", Some(finished), 0), "IDLE  undone");
+        assert_eq!(unwind_outcome("IDLE", Some(finished), 0), "IDLE  unwound");
     }
 }
 

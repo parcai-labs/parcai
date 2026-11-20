@@ -417,10 +417,10 @@ Usage: parcai filaments
        parcai fila
 
 Lists every filament in PARCAI_DB: id, state, the latest unwind result, created,
-last active, resolved, undone (compensated), and Pivot (irreversible) counts.
+last active, resolved, unwound (compensated), and Pivot (irreversible) counts.
 Takes no arguments. `fila` is a short alias for `filaments`. A filament that is
 `UNWINDING` is in the middle of an undo. After the walk, the result says
-`undone` when nothing is left to undo, or `aborted`, or `halted at step N`.
+`unwound` when nothing is left to undo, or `aborted`, or `halted at step N`.
 While a saved undo has not run, that column is blank.
 ";
 
@@ -429,7 +429,7 @@ Usage: parcai trace <filament_id> [--follow]
 
 Lists every step of one filament: step number, status, operation, resource.
 Step numbers start at 1 and are the numbers `parcai unwind` takes. A step whose
-undo has run says Undone. A step whose undo is saved and waiting stays
+undo has run says Unwound. A step whose undo is saved and waiting stays
 Committed.
 
   --follow   Re-enter a live unwind. Prints each step line as it happens, then
