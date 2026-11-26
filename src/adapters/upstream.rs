@@ -156,6 +156,18 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
                 payload: envelope.payload.clone(),
             });
         }
+        if envelope.operation == "create_pull_request" {
+            // The official server can close the pull request it just opened.
+            // The number is filled in from the create response.
+            return Ok(PendingCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: self.credential_id.clone(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+                inverse_operation: "update_pull_request".into(),
+                payload: envelope.payload.clone(),
+            });
+        }
         if envelope.operation == "create_branch" {
             // The official GitHub server has create_branch and no delete.
             // The inverse is sent to the local `parcai tools` process.
@@ -206,6 +218,24 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
         if pending.operation == "createJiraIssue" {
             let inverse =
                 jira_close_arguments(&self.client, &pending.adapter_id, &pending.payload, outcome)?;
+            return Ok(CompensationHandle {
+                handle_id: pending.action_token.clone(),
+                adapter_id: pending.adapter_id.clone(),
+                operation: pending.operation.clone(),
+                resource_ref: pending.resource_ref.clone(),
+                inverse_operation: pending.inverse_operation.clone(),
+                payload: inverse,
+                idempotency_token: format!("undo-{}", pending.action_token),
+            });
+        }
+        if pending.operation == "create_pull_request" {
+            let Some(inverse) = github_close_pr_arguments(&pending.payload, outcome) else {
+                return Err(AdapterError::CompensationUnresolved {
+                    adapter_id: pending.adapter_id.clone(),
+                    operation: pending.operation.clone(),
+                    detail: "github create named no pull request number to close".into(),
+                });
+            };
             return Ok(CompensationHandle {
                 handle_id: pending.action_token.clone(),
                 adapter_id: pending.adapter_id.clone(),
@@ -501,6 +531,28 @@ fn transition_is_done(transition: &Value) -> bool {
             Some("done") | Some("closed")
         ),
     }
+}
+
+/// Arguments for `update_pull_request`. Owner and repo come from the create
+/// request. The pull request number comes from the create response. The
+/// state is closed, and the title and body are left as they were.
+fn github_close_pr_arguments(request: &Value, outcome: &Value) -> Option<Value> {
+    let owner = text_field(request, "owner")?;
+    let repo = text_field(request, "repo")?;
+    if owner.contains('/') || repo.contains('/') || owner.is_empty() || repo.is_empty() {
+        return None;
+    }
+    let pull_number = match outcome.get("number")? {
+        Value::Number(number) => number.as_u64().filter(|number| *number > 0)?,
+        Value::String(number) => number.parse::<u64>().ok().filter(|number| *number > 0)?,
+        _ => return None,
+    };
+    Some(json!({
+        "owner": owner,
+        "repo": repo,
+        "pullNumber": pull_number,
+        "state": "closed",
+    }))
 }
 
 /// Arguments for `parcai_github_delete_branch`. Owner, repo, and branch

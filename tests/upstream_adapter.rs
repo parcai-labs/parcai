@@ -446,6 +446,141 @@ fn a_slack_send_nested_in_message_context_still_records_the_edit() {
 }
 
 #[test]
+fn a_github_create_pull_request_records_a_close_on_the_official_server() {
+    // Tombstone Undo: a pull request the agent opened is closed, and the
+    // pull request stays as the record. The official server already has
+    // update_pull_request with a state argument (README read 2026-11-25).
+    // Setup: create_pull_request returns pull request number 17. Success:
+    // the undo is update_pull_request on the same GitHub credential, with
+    // that number and state closed. parcai tools is not asked to close it.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"number\":17,\"state\":\"open\",\"title\":\"fix login\"}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "create_pull_request",
+            "github:create_pull_request",
+            json!({
+                "owner": "acme",
+                "repo": "widgets",
+                "title": "fix login",
+                "head": "feature/login",
+                "base": "main"
+            }),
+        ),
+        "tok-pr",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    let calls = upstream.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "create_pull_request");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!(
+            "expected a resolved close, got {:?}",
+            dispatched.compensation
+        );
+    };
+    assert_eq!(handle.adapter_id, "github");
+    assert_eq!(handle.inverse_operation, "update_pull_request");
+    assert_eq!(handle.payload["owner"], "acme");
+    assert_eq!(handle.payload["repo"], "widgets");
+    assert_eq!(handle.payload["pullNumber"], 17);
+    assert_eq!(handle.payload["state"], "closed");
+}
+
+#[test]
+fn a_github_pull_request_with_no_number_records_no_close() {
+    // The close has to name the pull request this call opened. Setup: the
+    // create response has a title and no number. Success: the create still
+    // runs, and no close is recorded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{"type": "text", "text": "{\"title\":\"fix login\"}"}],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "create_pull_request",
+            "github:create_pull_request",
+            json!({
+                "owner": "acme",
+                "repo": "widgets",
+                "title": "fix login",
+                "head": "feature/login",
+                "base": "main"
+            }),
+        ),
+        "tok-pr-missing",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    assert!(
+        matches!(
+            dispatched.compensation,
+            parcai::dispatch::CompensationStatus::Unresolved { .. }
+        ),
+        "{:?}",
+        dispatched.compensation
+    );
+}
+
+#[test]
+fn a_merged_pull_request_stays_a_pivot() {
+    // Merging lands the commits on the base branch. Closing is not an undo
+    // of that. Setup: merge_pull_request. Success: the call is forwarded
+    // and no undo is recorded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{"type": "text", "text": "{\"merged\":true,\"sha\":\"abc\"}"}],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "merge_pull_request",
+            "github:merge_pull_request",
+            json!({"owner": "acme", "repo": "widgets", "pullNumber": 17}),
+        ),
+        "tok-merge",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dispatched.compensation,
+        parcai::dispatch::CompensationStatus::Irreversible
+    );
+    assert_eq!(upstream.calls.lock().unwrap()[0].0, "merge_pull_request");
+}
+
+#[test]
 fn a_github_create_branch_records_a_delete_on_the_parcai_tools_server() {
     // Tombstone Undo, owner 2026-11-09: a GitHub branch is removed, not
     // rewritten. The official server has create_branch and no delete-branch

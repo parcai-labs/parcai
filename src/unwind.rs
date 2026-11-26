@@ -556,6 +556,7 @@ fn undo_phrase(inverse: &str) -> String {
     match inverse {
         "parcai_slack_edit_message" => "Slack message edited".to_string(),
         "parcai_github_delete_branch" => "GitHub branch deleted".to_string(),
+        "update_pull_request" => "GitHub pull request closed".to_string(),
         "transitionJiraIssue" => "Jira issue closed and labeled".to_string(),
         "terminate-instances" => "EC2 instance terminated".to_string(),
         "change-resource-record-sets" => "DNS record deleted".to_string(),
