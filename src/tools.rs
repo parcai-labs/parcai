@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 pub const TOOLS_CREDENTIAL: &str = "parcai";
 pub const SLACK_EDIT_TOOL: &str = "parcai_slack_edit_message";
 pub const SLACK_DELETE_TOOL: &str = "parcai_slack_delete_message";
+pub const GITHUB_DELETE_TOOL: &str = "parcai_github_delete_branch";
 pub const ROLLBACK_TEXT: &str = "This message was rolled back by Parcai.";
 
 /// Slack Web API client. `base` is `https://slack.com/api` unless a test
@@ -71,9 +72,75 @@ impl SlackWeb {
     }
 }
 
+/// GitHub REST client. `base` is `https://api.github.com` unless a test
+/// points it at a local server. This process deletes a branch the official
+/// MCP server can create but cannot delete.
+pub struct GitHubWeb {
+    base: String,
+    token: String,
+    agent: ureq::Agent,
+}
+
+impl GitHubWeb {
+    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
+        let agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .build()
+            .into();
+        Self {
+            base: base.into(),
+            token: token.into(),
+            agent,
+        }
+    }
+
+    /// `PARCAI_GITHUB_TOKEN` is the key. `PARCAI_GITHUB_API` overrides the
+    /// base URL. The official GitHub MCP server's key is a different variable
+    /// and is hidden from this process.
+    pub fn from_env() -> Self {
+        let base =
+            std::env::var("PARCAI_GITHUB_API").unwrap_or_else(|_| "https://api.github.com".into());
+        let token = std::env::var("PARCAI_GITHUB_TOKEN").unwrap_or_default();
+        Self::new(base, token)
+    }
+
+    /// DELETE `/repos/{owner}/{repo}/git/refs/heads/{branch}`. A 2xx response
+    /// is success. GitHub's success is usually 204 with an empty body.
+    pub fn delete_branch(&self, owner: &str, repo: &str, branch: &str) -> Result<Value, String> {
+        if self.token.is_empty() {
+            return Err("set PARCAI_GITHUB_TOKEN".into());
+        }
+        let Some(url) = github_delete_url(&self.base, owner, repo, branch) else {
+            return Err("owner, repo, or branch is not a branch ref".into());
+        };
+        let response = self
+            .agent
+            .delete(&url)
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Accept", "application/vnd.github+json")
+            .header("User-Agent", "parcai")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+            .map_err(|error| error.to_string())?;
+        let status = response.status().as_u16();
+        let text = response
+            .into_body()
+            .read_to_string()
+            .map_err(|error| error.to_string())?;
+        if !(200..300).contains(&status) {
+            return Err(format!("HTTP {status}"));
+        }
+        if text.trim().is_empty() {
+            return Ok(json!({"deleted": true}));
+        }
+        Ok(serde_json::from_str(&text).unwrap_or_else(|_| json!({"deleted": true, "body": text})))
+    }
+}
+
 /// Read JSON-RPC lines from `input` and write replies to `output`.
 /// A notification gets no reply.
-pub fn serve(slack: &SlackWeb) -> std::io::Result<()> {
+pub fn serve(slack: &SlackWeb, github: &GitHubWeb) -> std::io::Result<()> {
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout();
     for line in stdin.lock().lines() {
@@ -81,7 +148,7 @@ pub fn serve(slack: &SlackWeb) -> std::io::Result<()> {
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(reply) = handle_line(&line, slack) {
+        if let Some(reply) = handle_line(&line, slack, github) {
             writeln!(stdout, "{reply}")?;
             stdout.flush()?;
         }
@@ -90,7 +157,7 @@ pub fn serve(slack: &SlackWeb) -> std::io::Result<()> {
 }
 
 /// One JSON-RPC line. `None` when the request is a notification.
-pub fn handle_line(line: &str, slack: &SlackWeb) -> Option<String> {
+pub fn handle_line(line: &str, slack: &SlackWeb, github: &GitHubWeb) -> Option<String> {
     let request: Value = serde_json::from_str(line).ok()?;
     let id = request.get("id")?.clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -113,7 +180,7 @@ pub fn handle_line(line: &str, slack: &SlackWeb) -> Option<String> {
                 .pointer("/params/arguments")
                 .cloned()
                 .unwrap_or(Value::Null);
-            reply(&id, call_tool(slack, name, &arguments))
+            reply(&id, call_tool(slack, github, name, &arguments))
         }
         other => error_reply(&id, -32601, &format!("unknown method {other}")),
     };
@@ -148,10 +215,38 @@ fn tools() -> Vec<Value> {
                 "required": ["channel", "ts"]
             }
         }),
+        json!({
+            "name": GITHUB_DELETE_TOOL,
+            "description": "Delete a GitHub branch the agent created. Refuses a name that is not a branch ref.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner": {"type": "string"},
+                    "repo": {"type": "string"},
+                    "branch": {"type": "string"}
+                },
+                "required": ["owner", "repo", "branch"]
+            }
+        }),
     ]
 }
 
-fn call_tool(slack: &SlackWeb, name: &str, arguments: &Value) -> Value {
+fn call_tool(slack: &SlackWeb, github: &GitHubWeb, name: &str, arguments: &Value) -> Value {
+    if name == GITHUB_DELETE_TOOL {
+        let Some(owner) = arguments.get("owner").and_then(Value::as_str) else {
+            return tool_error("owner is required");
+        };
+        let Some(repo) = arguments.get("repo").and_then(Value::as_str) else {
+            return tool_error("repo is required");
+        };
+        let Some(branch) = arguments.get("branch").and_then(Value::as_str) else {
+            return tool_error("branch is required");
+        };
+        return match github.delete_branch(owner, repo, branch) {
+            Ok(body) => tool_ok(&body),
+            Err(error) => tool_error(&error),
+        };
+    }
     if name != SLACK_EDIT_TOOL && name != SLACK_DELETE_TOOL {
         return tool_error(&format!("unknown tool {name}"));
     }
@@ -197,6 +292,58 @@ fn call_tool(slack: &SlackWeb, name: &str, arguments: &Value) -> Value {
             }
         }
     }
+}
+
+/// `None` when owner, repo, or branch could name a different ref. A branch
+/// may contain slashes (`feature/login`). `..`, a leading slash, and an
+/// empty segment are refused.
+fn github_delete_url(base: &str, owner: &str, repo: &str, branch: &str) -> Option<String> {
+    if !github_segment(owner) || !github_segment(repo) || !github_branch(branch) {
+        return None;
+    }
+    let branch_path = branch
+        .split('/')
+        .map(encode_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+    Some(format!(
+        "{}/repos/{}/{}/git/refs/heads/{branch_path}",
+        base.trim_end_matches('/'),
+        encode_segment(owner),
+        encode_segment(repo),
+    ))
+}
+
+fn github_segment(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('/')
+        && !value.contains('\\')
+        && !value.contains("..")
+        && !value.contains('\0')
+}
+
+fn github_branch(branch: &str) -> bool {
+    !branch.is_empty()
+        && !branch.starts_with('/')
+        && !branch.ends_with('/')
+        && !branch.contains("//")
+        && !branch.contains('\\')
+        && !branch.contains('\0')
+        && !branch.contains(' ')
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn encode_segment(value: &str) -> String {
+    let mut out = String::new();
+    for byte in value.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(byte as char),
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn slack_ok(body: &Value) -> bool {

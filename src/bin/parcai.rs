@@ -17,7 +17,7 @@ use parcai::cli::{
 use parcai::control::{encode_control, ControlCommand};
 use parcai::hashing::FilamentId;
 use parcai::proxy::{spin_socket_path, unwind_report_path};
-use parcai::tools::{serve, SlackWeb};
+use parcai::tools::{serve, GitHubWeb, SlackWeb};
 use parcai::{
     confirmed, plan_unwind, unwind_close, unwind_outcome, unwind_progress_path, AbortOutcome,
     CliCommand, OperatorResolution, ParcaiDb, ProgressCursor, StepId,
@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         };
     }
     if let CliCommand::Tools = &command {
-        return match serve(&SlackWeb::from_env()) {
+        return match serve(&SlackWeb::from_env(), &GitHubWeb::from_env()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("{error}");

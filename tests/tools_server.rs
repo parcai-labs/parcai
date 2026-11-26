@@ -6,8 +6,13 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 
-use parcai::tools::{handle_line, SlackWeb};
+use parcai::tools::{handle_line, GitHubWeb, SlackWeb};
 use serde_json::{json, Value};
+
+fn slack_line(line: &str, slack: &SlackWeb) -> Option<String> {
+    let github = GitHubWeb::new("http://127.0.0.1:9", "");
+    handle_line(line, slack, &github)
+}
 
 #[test]
 fn edit_lists_the_tool_and_posts_chat_update() {
@@ -19,7 +24,7 @@ fn edit_lists_the_tool_and_posts_chat_update() {
     let (base, captured) = fake_slack(1, |_| r#"{"ok":true}"#.to_string());
     let slack = SlackWeb::new(base, "xoxp-test");
     let listed: Value = serde_json::from_str(
-        &handle_line(
+        &slack_line(
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}).to_string(),
             &slack,
         )
@@ -34,7 +39,7 @@ fn edit_lists_the_tool_and_posts_chat_update() {
         .collect();
     assert!(names.contains(&"parcai_slack_edit_message"), "{names:?}");
 
-    let reply = handle_line(
+    let reply = slack_line(
         &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
             "params": {
@@ -81,7 +86,7 @@ fn a_failed_edit_posts_a_thread_reply_carrying_the_token() {
         }
     });
     let slack = SlackWeb::new(base, "xoxp-test");
-    let reply = handle_line(
+    let reply = slack_line(
         &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
             "params": {
@@ -120,10 +125,10 @@ fn delete_lists_its_own_tool_and_posts_chat_delete() {
     // names parcai_slack_delete_message, and the HTTP call is chat.delete.
     let (base, captured) = fake_slack(1, |_| r#"{"ok":true}"#.to_string());
     let slack = SlackWeb::new(base, "xoxp-test");
-    let listed = handle_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &slack)
+    let listed = slack_line(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &slack)
         .expect("tools/list replies");
     assert!(listed.contains("parcai_slack_delete_message"), "{listed}");
-    let reply = handle_line(
+    let reply = slack_line(
         &json!({
             "jsonrpc":"2.0","id":2,"method":"tools/call",
             "params": {
@@ -142,6 +147,101 @@ fn delete_lists_its_own_tool_and_posts_chat_delete() {
     assert!(requests[0].contains("POST /chat.delete"), "{}", requests[0]);
     assert!(requests[0].contains("C123"), "{}", requests[0]);
     assert!(requests[0].contains("1503435956.000247"), "{}", requests[0]);
+}
+
+#[test]
+fn delete_branch_lists_the_tool_and_deletes_the_git_ref() {
+    // Tombstone Undo, owner 2026-11-09: a created GitHub branch is removed.
+    // The official server has no delete-branch tool. Setup: a local fake
+    // GitHub HTTP server that answers 204, and one tools/call with the owner,
+    // repo, and branch an unwind would send. Success: tools/list names
+    // parcai_github_delete_branch, and the HTTP call is DELETE of
+    // refs/heads/feature/login with the bearer token.
+    let (base, captured) = fake_github_204();
+    let slack = SlackWeb::new("http://127.0.0.1:9", "unused");
+    let github = GitHubWeb::new(base, "github_pat_test");
+    let listed = handle_line(
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+        &slack,
+        &github,
+    )
+    .expect("tools/list replies");
+    assert!(listed.contains("parcai_github_delete_branch"), "{listed}");
+    let reply = handle_line(
+        &json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params": {
+                "name": "parcai_github_delete_branch",
+                "arguments": {
+                    "owner": "acme",
+                    "repo": "widgets",
+                    "branch": "feature/login"
+                }
+            }
+        })
+        .to_string(),
+        &slack,
+        &github,
+    )
+    .expect("tools/call replies");
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    let requests = captured.join().unwrap();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].contains("DELETE /repos/acme/widgets/git/refs/heads/feature/login"),
+        "{}",
+        requests[0]
+    );
+    assert!(
+        requests[0].contains("Bearer github_pat_test"),
+        "{}",
+        requests[0]
+    );
+}
+
+/// One request, answered 204 with an empty body, the way GitHub deletes a ref.
+fn fake_github_204() -> (String, thread::JoinHandle<Vec<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let handle = thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut socket = loop {
+            match listener.accept() {
+                Ok((socket, _)) => break socket,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return Vec::new();
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("accept failed: {error}"),
+            }
+        };
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 2048];
+        loop {
+            match socket.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if request_complete(&buf) {
+                        break;
+                    }
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let response = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        socket.write_all(response.as_bytes()).unwrap();
+        vec![text]
+    });
+    (format!("http://{address}"), handle)
 }
 
 /// Accept `count` HTTP requests and return each raw request.

@@ -1,4 +1,4 @@
 {
-  "python.defaultInterpreterPath": "demos/vanilla/.venv/bin/python",
+  "python.defaultInterpreterPath": "${workspaceFolder}/demos/vanilla/.venv/bin/python",
   "python.analysis.extraPaths": ["demos/vanilla"]
 }

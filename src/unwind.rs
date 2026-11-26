@@ -555,6 +555,8 @@ fn undone_from_progress(progress: &str) -> Vec<ClosedStep> {
 fn undo_phrase(inverse: &str) -> String {
     match inverse {
         "parcai_slack_edit_message" => "Slack message edited".to_string(),
+        "parcai_github_delete_branch" => "GitHub branch deleted".to_string(),
+        "transitionJiraIssue" => "Jira issue closed and labeled".to_string(),
         "terminate-instances" => "EC2 instance terminated".to_string(),
         "change-resource-record-sets" => "DNS record deleted".to_string(),
         other => other.to_string(),

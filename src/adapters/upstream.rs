@@ -4,7 +4,7 @@
 
 use serde_json::{json, Value};
 
-use crate::tools::{ROLLBACK_TEXT, SLACK_EDIT_TOOL, TOOLS_CREDENTIAL};
+use crate::tools::{GITHUB_DELETE_TOOL, ROLLBACK_TEXT, SLACK_EDIT_TOOL, TOOLS_CREDENTIAL};
 
 use crate::adapter::{
     AdapterError, CompensationHandle, DispatchEnvelope, PendingCompensation, ProbeOutcome,
@@ -143,6 +143,31 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
             adapter_id: self.credential_id.clone(),
             operation: envelope.operation.clone(),
         };
+        if envelope.operation == "createJiraIssue" {
+            // Close and label go back to the official Jira server. The
+            // transition id is filled in after the create, once the workflow
+            // lists a destination in the Done category.
+            return Ok(PendingCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: self.credential_id.clone(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+                inverse_operation: JIRA_TRANSITION_TOOL.into(),
+                payload: envelope.payload.clone(),
+            });
+        }
+        if envelope.operation == "create_branch" {
+            // The official GitHub server has create_branch and no delete.
+            // The inverse is sent to the local `parcai tools` process.
+            return Ok(PendingCompensation {
+                action_token: envelope.idempotency_token().unwrap_or_default().into(),
+                adapter_id: TOOLS_CREDENTIAL.into(),
+                operation: envelope.operation.clone(),
+                resource_ref: envelope.resource_ref.clone(),
+                inverse_operation: GITHUB_DELETE_TOOL.into(),
+                payload: envelope.payload.clone(),
+            });
+        }
         if envelope.operation == "slack_send_message" {
             // The official Slack server has no edit tool. The inverse is sent
             // to the local `parcai tools` process, whose credential is the
@@ -178,6 +203,37 @@ impl<C: UpstreamClient> ResourceAdapter for UpstreamAdapter<C> {
         pending: &PendingCompensation,
         outcome: &Value,
     ) -> Result<CompensationHandle, AdapterError> {
+        if pending.operation == "createJiraIssue" {
+            let inverse =
+                jira_close_arguments(&self.client, &pending.adapter_id, &pending.payload, outcome)?;
+            return Ok(CompensationHandle {
+                handle_id: pending.action_token.clone(),
+                adapter_id: pending.adapter_id.clone(),
+                operation: pending.operation.clone(),
+                resource_ref: pending.resource_ref.clone(),
+                inverse_operation: pending.inverse_operation.clone(),
+                payload: inverse,
+                idempotency_token: format!("undo-{}", pending.action_token),
+            });
+        }
+        if pending.inverse_operation == GITHUB_DELETE_TOOL {
+            let Some(inverse) = github_delete_arguments(&pending.payload, outcome) else {
+                return Err(AdapterError::CompensationUnresolved {
+                    adapter_id: pending.adapter_id.clone(),
+                    operation: pending.operation.clone(),
+                    detail: "github create named no branch ref to delete".into(),
+                });
+            };
+            return Ok(CompensationHandle {
+                handle_id: pending.action_token.clone(),
+                adapter_id: pending.adapter_id.clone(),
+                operation: pending.operation.clone(),
+                resource_ref: pending.resource_ref.clone(),
+                inverse_operation: pending.inverse_operation.clone(),
+                payload: inverse,
+                idempotency_token: format!("undo-{}", pending.action_token),
+            });
+        }
         if pending.inverse_operation == SLACK_EDIT_TOOL {
             let Some(inverse) =
                 slack_edit_arguments(&pending.payload, outcome, &pending.action_token)
@@ -365,6 +421,107 @@ fn slack_edit_arguments(request: &Value, outcome: &Value, token: &str) -> Option
         "ts": ts,
         "text": ROLLBACK_TEXT,
         "idempotency_token": token,
+    }))
+}
+
+const JIRA_TRANSITION_TOOL: &str = "transitionJiraIssue";
+const JIRA_LIST_TRANSITIONS: &str = "listJiraIssueTransitions";
+const JIRA_ROLLBACK_LABEL: &str = "parcai-rolled-back";
+
+/// Arguments for `transitionJiraIssue`. The issue key comes from the create
+/// response. The transition id is the first one whose destination status
+/// category is `done`. The label rides on that same call. A workflow with
+/// no Done-category transition records no undo.
+fn jira_close_arguments(
+    client: &impl UpstreamClient,
+    adapter_id: &str,
+    request: &Value,
+    outcome: &Value,
+) -> Result<Value, AdapterError> {
+    let unresolved = |detail: &str| AdapterError::CompensationUnresolved {
+        adapter_id: adapter_id.into(),
+        operation: "createJiraIssue".into(),
+        detail: detail.into(),
+    };
+    let Some(key) = text_field(outcome, "key").or_else(|| text_field(outcome, "issueKey")) else {
+        return Err(unresolved("jira create named no issue key"));
+    };
+    let Some(cloud) = text_field(request, "cloudId") else {
+        return Err(unresolved("jira create named no cloudId"));
+    };
+    let listed = client
+        .call_tool(
+            JIRA_LIST_TRANSITIONS,
+            &json!({"cloudId": cloud, "issueIdOrKey": key}),
+        )
+        .map_err(|error| unresolved(&format!("jira transitions could not be read: {error:?}")))?;
+    let body = provider_body(adapter_id, &listed)
+        .map_err(|error| unresolved(&format!("jira transitions could not be read: {error:?}")))?;
+    let Some(transition_id) = done_transition_id(&body) else {
+        return Err(unresolved(
+            "jira issue has no transition into the Done category",
+        ));
+    };
+    Ok(json!({
+        "cloudId": cloud,
+        "issueIdOrKey": key,
+        "transition": {"id": transition_id},
+        "update": {"labels": [{"add": JIRA_ROLLBACK_LABEL}]},
+    }))
+}
+
+/// The Jira REST transitions document: `transitions[].to.statusCategory.key`.
+/// When that category is missing, a destination named Done or Closed counts.
+fn done_transition_id(body: &Value) -> Option<String> {
+    let transitions = body.get("transitions")?.as_array()?;
+    transitions.iter().find_map(|transition| {
+        if !transition_is_done(transition) {
+            return None;
+        }
+        match transition.get("id")? {
+            Value::String(id) if !id.is_empty() => Some(id.clone()),
+            Value::Number(id) => Some(id.to_string()),
+            _ => None,
+        }
+    })
+}
+
+fn transition_is_done(transition: &Value) -> bool {
+    match transition
+        .pointer("/to/statusCategory/key")
+        .and_then(Value::as_str)
+    {
+        Some(key) => key.eq_ignore_ascii_case("done"),
+        None => matches!(
+            transition
+                .pointer("/to/name")
+                .and_then(Value::as_str)
+                .map(|name| name.to_ascii_lowercase())
+                .as_deref(),
+            Some("done") | Some("closed")
+        ),
+    }
+}
+
+/// Arguments for `parcai_github_delete_branch`. Owner, repo, and branch
+/// come from the create request. The response `ref` must be
+/// `refs/heads/{branch}`, so a create that names a different ref records
+/// no delete.
+fn github_delete_arguments(request: &Value, outcome: &Value) -> Option<Value> {
+    let owner = text_field(request, "owner")?;
+    let repo = text_field(request, "repo")?;
+    let branch = text_field(request, "branch")?;
+    if owner.contains('/') || repo.contains('/') || branch.is_empty() || branch.contains("..") {
+        return None;
+    }
+    let expected = format!("refs/heads/{branch}");
+    if text_field(outcome, "ref")? != expected {
+        return None;
+    }
+    Some(json!({
+        "owner": owner,
+        "repo": repo,
+        "branch": branch,
     }))
 }
 

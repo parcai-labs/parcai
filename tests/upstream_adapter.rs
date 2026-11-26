@@ -446,6 +446,252 @@ fn a_slack_send_nested_in_message_context_still_records_the_edit() {
 }
 
 #[test]
+fn a_github_create_branch_records_a_delete_on_the_parcai_tools_server() {
+    // Tombstone Undo, owner 2026-11-09: a GitHub branch is removed, not
+    // rewritten. The official server has create_branch and no delete-branch
+    // tool (checked 2026-11-25; the delete_branch pull request is still
+    // open). Setup: create_branch for owner/repo branch feature/login, and
+    // the response ref is refs/heads/feature/login. Success: the undo names
+    // parcai_github_delete_branch on credential parcai, with that owner,
+    // repo, and branch. The official server is not asked to delete.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"ref\":\"refs/heads/feature/login\",\"object\":{\"sha\":\"abc123\"}}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "create_branch",
+            "github:create_branch",
+            json!({
+                "owner": "acme",
+                "repo": "widgets",
+                "branch": "feature/login",
+                "from_branch": "main"
+            }),
+        ),
+        "tok-branch",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    let calls = upstream.calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, "create_branch");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!(
+            "expected a resolved delete, got {:?}",
+            dispatched.compensation
+        );
+    };
+    assert_eq!(handle.adapter_id, "parcai");
+    assert_eq!(handle.inverse_operation, "parcai_github_delete_branch");
+    assert_eq!(handle.payload["owner"], "acme");
+    assert_eq!(handle.payload["repo"], "widgets");
+    assert_eq!(handle.payload["branch"], "feature/login");
+}
+
+#[test]
+fn a_github_branch_response_that_names_a_different_ref_records_no_delete() {
+    // The delete must name the branch this call created. Setup: the request
+    // asks for feature/login, and the response ref is refs/heads/main.
+    // Success: the create still runs, and no delete is recorded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{
+                "type": "text",
+                "text": "{\"ref\":\"refs/heads/main\"}"
+            }],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "create_branch",
+            "github:create_branch",
+            json!({"owner": "acme", "repo": "widgets", "branch": "feature/login"}),
+        ),
+        "tok-mismatch",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    assert!(
+        matches!(
+            dispatched.compensation,
+            parcai::dispatch::CompensationStatus::Unresolved { .. }
+        ),
+        "{:?}",
+        dispatched.compensation
+    );
+}
+
+#[test]
+fn a_jira_create_records_a_close_and_label_on_the_official_server() {
+    // Tombstone Undo, owner 2026-11-09: a Jira issue is closed and labeled,
+    // not deleted. The inverse is the official server's transitionJiraIssue,
+    // not a tool on parcai. Setup: createJiraIssue returns PROJ-1, then
+    // listJiraIssueTransitions offers an In Progress transition and a
+    // transition whose destination category is done. Success: the undo is
+    // transitionJiraIssue on the same Atlassian credential, with that
+    // transition id and the label parcai-rolled-back.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![
+            Ok(jira_tool_text(r#"{"key":"PROJ-1","id":"10001"}"#)),
+            Ok(jira_tool_text(
+                r#"{"transitions":[{"id":"21","name":"Start","to":{"name":"In Progress","statusCategory":{"key":"indeterminate"}}},{"id":"31","name":"Done","to":{"name":"Done","statusCategory":{"key":"done"}}}]}"#,
+            )),
+        ]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.atlassian.com", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "mcp.atlassian.com",
+            "createJiraIssue",
+            "mcp.atlassian.com:createJiraIssue",
+            json!({
+                "cloudId": "cloud-1",
+                "projectKey": "PROJ",
+                "issueTypeName": "Task",
+                "summary": "deploy failed"
+            }),
+        ),
+        "tok-jira",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    let calls = upstream.calls.lock().unwrap();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(calls[0].0, "createJiraIssue");
+    assert_eq!(calls[1].0, "listJiraIssueTransitions");
+    assert_eq!(calls[1].1["issueIdOrKey"], "PROJ-1");
+    assert_eq!(calls[1].1["cloudId"], "cloud-1");
+    let parcai::dispatch::CompensationStatus::Resolved(handle) = dispatched.compensation else {
+        panic!(
+            "expected a resolved close, got {:?}",
+            dispatched.compensation
+        );
+    };
+    assert_eq!(handle.adapter_id, "mcp.atlassian.com");
+    assert_eq!(handle.inverse_operation, "transitionJiraIssue");
+    assert_eq!(handle.payload["issueIdOrKey"], "PROJ-1");
+    assert_eq!(handle.payload["cloudId"], "cloud-1");
+    assert_eq!(handle.payload["transition"]["id"], "31");
+    assert_eq!(
+        handle.payload["update"]["labels"][0]["add"],
+        "parcai-rolled-back"
+    );
+}
+
+#[test]
+fn a_jira_create_with_no_done_transition_records_no_close() {
+    // A workflow with no Done-category transition cannot be closed by
+    // guessing a status name. Setup: the only transition stays In Progress.
+    // Success: the create still runs, and no close is recorded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![
+            Ok(jira_tool_text(r#"{"key":"PROJ-2"}"#)),
+            Ok(jira_tool_text(
+                r#"{"transitions":[{"id":"21","name":"Start","to":{"name":"In Progress","statusCategory":{"key":"indeterminate"}}}]}"#,
+            )),
+        ]),
+    };
+    let adapter = UpstreamAdapter::new("mcp.atlassian.com", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "mcp.atlassian.com",
+            "createJiraIssue",
+            "mcp.atlassian.com:createJiraIssue",
+            json!({
+                "cloudId": "cloud-1",
+                "projectKey": "PROJ",
+                "issueTypeName": "Task",
+                "summary": "deploy failed"
+            }),
+        ),
+        "tok-jira-open",
+        None,
+    )
+    .unwrap();
+    assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
+    assert_eq!(upstream.calls.lock().unwrap().len(), 2);
+    assert!(
+        matches!(
+            dispatched.compensation,
+            parcai::dispatch::CompensationStatus::Unresolved { .. }
+        ),
+        "{:?}",
+        dispatched.compensation
+    );
+}
+
+fn jira_tool_text(body: &str) -> Value {
+    json!({
+        "content": [{"type": "text", "text": body}],
+        "isError": false
+    })
+}
+
+#[test]
+fn a_github_file_write_stays_a_pivot() {
+    // Tombstone Undo: overwriting an existing GitHub file stays a Pivot.
+    // The step log does not keep the old bytes. Setup: create_or_update_file.
+    // Success: the call is forwarded and no undo is recorded.
+    let upstream = Scripted {
+        calls: Mutex::new(Vec::new()),
+        replies: RefCell::new(vec![Ok(json!({
+            "content": [{"type": "text", "text": "{\"commit\":{\"sha\":\"abc\"}}"}],
+            "isError": false
+        }))]),
+    };
+    let adapter = UpstreamAdapter::new("github", &upstream);
+    let mut log = parcai::compensation::CompensationStack::default();
+    let dispatched = dispatch(
+        &adapter,
+        &mut log,
+        DispatchEnvelope::new(
+            "github",
+            "create_or_update_file",
+            "github:create_or_update_file",
+            json!({"owner": "acme", "repo": "widgets", "path": "README.md", "content": "hi"}),
+        ),
+        "tok-file",
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dispatched.compensation,
+        parcai::dispatch::CompensationStatus::Irreversible
+    );
+    assert_eq!(upstream.calls.lock().unwrap()[0].0, "create_or_update_file");
+}
+
+#[test]
 fn an_unknown_upstream_tool_is_a_pivot_and_still_runs() {
     // Locked invariant: a tool with no mapped inverse is a Pivot. Setup: a
     // tool name the bundled specs do not know. Success: register_compensation

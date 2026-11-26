@@ -513,16 +513,20 @@ Usage: parcai tools
 
 MCP server on stdin and stdout for the undo tools an official MCP server does
 not have. `parcai spin` starts it when PARCAI_UPSTREAMS names this command.
-Slack edit and delete call Slack's Web API. The official Slack server stays
-a separate upstream.
+Slack edit and delete call Slack's Web API. GitHub branch delete calls
+GitHub's REST API. The official Slack and GitHub servers stay separate
+upstreams.
 
-  PARCAI_SLACK_TOKEN  Bearer token for chat.update, chat.delete, and the
-                      thread-reply fallback. Not the variable named on the
-                      official Slack upstream.
-  PARCAI_SLACK_API    Slack Web API base. Default https://slack.com/api.
+  PARCAI_SLACK_TOKEN   Bearer token for chat.update, chat.delete, and the
+                       thread-reply fallback. Not the variable named on the
+                       official Slack upstream.
+  PARCAI_SLACK_API     Slack Web API base. Default https://slack.com/api.
+  PARCAI_GITHUB_TOKEN  Bearer token for deleting a branch. Not the variable
+                       named on the official GitHub upstream.
+  PARCAI_GITHUB_API    GitHub API base. Default https://api.github.com.
 
 Example:
-  PARCAI_SLACK_TOKEN=xoxp-... parcai tools
+  PARCAI_SLACK_TOKEN=xoxp-... PARCAI_GITHUB_TOKEN=github_pat_... parcai tools
 ";
 
 const HELP: &str = "\
