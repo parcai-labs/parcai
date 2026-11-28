@@ -578,6 +578,15 @@ impl CompensationLog for UnavailableLog {
             action_token: action_token.into(),
         })
     }
+
+    fn settle_irreversible(
+        &mut self,
+        mark: &parcai::IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        Err(CompensationError::Conflict {
+            action_token: mark.action_token.clone(),
+        })
+    }
 }
 
 impl StepSink for UnavailableLog {}

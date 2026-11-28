@@ -82,6 +82,14 @@ pub trait CompensationLog {
     /// The call did not land. Drop the Pivot mark so an unwind does not stop
     /// on it. The row stays, marked retracted or discarded.
     fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError>;
+
+    /// The call landed, and the pending undo cannot be built. Change that
+    /// pending row into a Pivot. Recording a new irreversible row conflicts
+    /// while the pending row still holds the token.
+    fn settle_irreversible(
+        &mut self,
+        mark: &IrreversibleCompensation,
+    ) -> Result<(), CompensationError>;
 }
 
 /// In-memory compensation stack, oldest entry first.
@@ -196,6 +204,38 @@ impl CompensationLog for CompensationStack {
             }
             Some(CompensationEntry::Irreversible(existing)) if existing == mark => Ok(()),
             Some(_) => Err(CompensationError::Conflict {
+                action_token: mark.action_token.clone(),
+            }),
+        }
+    }
+
+    fn settle_irreversible(
+        &mut self,
+        mark: &IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        enum Found {
+            Pending,
+            Same,
+            Conflict,
+            Missing,
+        }
+        let found = match self.get(&mark.action_token) {
+            Some(CompensationEntry::Pending(_)) => Found::Pending,
+            Some(CompensationEntry::Irreversible(existing)) if existing == mark => Found::Same,
+            Some(_) => Found::Conflict,
+            None => Found::Missing,
+        };
+        match found {
+            Found::Pending => {
+                let index = self.pending_position(&mark.action_token)?;
+                self.entries[index] = CompensationEntry::Irreversible(mark.clone());
+                Ok(())
+            }
+            Found::Same => Ok(()),
+            Found::Conflict => Err(CompensationError::Conflict {
+                action_token: mark.action_token.clone(),
+            }),
+            Found::Missing => Err(CompensationError::Unknown {
                 action_token: mark.action_token.clone(),
             }),
         }

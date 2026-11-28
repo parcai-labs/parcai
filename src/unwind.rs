@@ -717,7 +717,8 @@ fn error_detail(error: &AdapterError) -> String {
         | AdapterError::NotApplied { detail, .. }
         | AdapterError::CredentialExpired { detail, .. }
         | AdapterError::CompensationNotRecorded { detail }
-        | AdapterError::CompensationUnresolved { detail, .. } => detail.clone(),
+        | AdapterError::CompensationUnresolved { detail, .. }
+        | AdapterError::InverseUnavailable { detail, .. } => detail.clone(),
         other => format!("{other:?}"),
     }
 }

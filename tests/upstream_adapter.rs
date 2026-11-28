@@ -740,10 +740,12 @@ fn a_jira_create_records_a_close_and_label_on_the_official_server() {
 }
 
 #[test]
-fn a_jira_create_with_no_done_transition_records_no_close() {
-    // A workflow with no Done-category transition cannot be closed by
-    // guessing a status name. Setup: the only transition stays In Progress.
-    // Success: the create still runs, and no close is recorded.
+fn a_jira_create_with_no_done_transition_is_a_pivot() {
+    // Tombstone Undo and ADR-007: a Jira create whose workflow has no move
+    // into Done cannot be closed, so the step is a Pivot. The row starts
+    // pending, because the issue does not exist yet. Setup: the only
+    // transition stays In Progress. Success: the create still runs, and the
+    // pending undo becomes irreversible. Unwind then stops at this step.
     let upstream = Scripted {
         calls: Mutex::new(Vec::new()),
         replies: RefCell::new(vec![
@@ -775,13 +777,17 @@ fn a_jira_create_with_no_done_transition_records_no_close() {
     .unwrap();
     assert!(dispatched.output.is_ok(), "{:?}", dispatched.output);
     assert_eq!(upstream.calls.lock().unwrap().len(), 2);
+    assert_eq!(
+        dispatched.compensation,
+        parcai::dispatch::CompensationStatus::Irreversible
+    );
     assert!(
         matches!(
-            dispatched.compensation,
-            parcai::dispatch::CompensationStatus::Unresolved { .. }
+            log.get("tok-jira-open"),
+            Some(parcai::CompensationEntry::Irreversible(_))
         ),
         "{:?}",
-        dispatched.compensation
+        log.get("tok-jira-open")
     );
 }
 

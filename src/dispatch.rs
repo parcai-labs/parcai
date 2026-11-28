@@ -267,6 +267,25 @@ where
         Some(UndoSlot::Pending(pending)) => {
             match resolve_compensation(adapter, log, &pending, response) {
                 Ok(handle) => CompensationStatus::Resolved(handle),
+                Err(AdapterError::InverseUnavailable { .. }) => {
+                    let mark = IrreversibleCompensation {
+                        action_token: pending.action_token.clone(),
+                        adapter_id: pending.adapter_id.clone(),
+                        operation: pending.operation.clone(),
+                        resource_ref: pending.resource_ref.clone(),
+                    };
+                    match log.settle_irreversible(&mark) {
+                        Ok(()) => CompensationStatus::Irreversible,
+                        Err(error) => CompensationStatus::Unresolved {
+                            pending,
+                            error: AdapterError::CompensationUnresolved {
+                                adapter_id: mark.adapter_id,
+                                operation: mark.operation,
+                                detail: format!("{error:?}"),
+                            },
+                        },
+                    }
+                }
                 Err(error) => CompensationStatus::Unresolved { pending, error },
             }
         }

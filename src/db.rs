@@ -2380,6 +2380,51 @@ fn record_irreversible_on(
     }
 }
 
+/// The pending undo cannot be built. The same row becomes a Pivot.
+fn settle_irreversible_on(
+    conn: &Connection,
+    mark: &crate::compensation::IrreversibleCompensation,
+) -> Result<(), CompensationError> {
+    let now = now_secs();
+    let changed = conn
+        .execute(
+            r#"
+            UPDATE compensations
+            SET status = 'IRREVERSIBLE',
+                inverse_operation = '',
+                payload_json = '{}',
+                resolved_at = ?1
+            WHERE action_token = ?2 AND status = 'PENDING';
+            "#,
+            params![now, mark.action_token],
+        )
+        .map_err(|e| CompensationError::Conflict {
+            action_token: format!("{e}"),
+        })?;
+    if changed == 1 {
+        return Ok(());
+    }
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM compensations WHERE action_token = ?1;",
+            params![mark.action_token],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| CompensationError::Conflict {
+            action_token: format!("db read error: {e}"),
+        })?;
+    match status {
+        Some(status) if status == "IRREVERSIBLE" => Ok(()),
+        Some(_) => Err(CompensationError::Conflict {
+            action_token: mark.action_token.clone(),
+        }),
+        None => Err(CompensationError::Unknown {
+            action_token: mark.action_token.clone(),
+        }),
+    }
+}
+
 impl CompensationLog for ParcaiDb {
     fn record_pending(&mut self, pending: &PendingCompensation) -> Result<(), CompensationError> {
         self.on_token(&pending.action_token, |conn| {
@@ -2408,6 +2453,15 @@ impl CompensationLog for ParcaiDb {
     fn retract_irreversible(&mut self, action_token: &str) -> Result<(), CompensationError> {
         self.on_token(action_token, |conn| {
             retract_irreversible_on(conn, action_token)
+        })
+    }
+
+    fn settle_irreversible(
+        &mut self,
+        mark: &crate::compensation::IrreversibleCompensation,
+    ) -> Result<(), CompensationError> {
+        self.on_token(&mark.action_token, |conn| {
+            settle_irreversible_on(conn, mark)
         })
     }
 }

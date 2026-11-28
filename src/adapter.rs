@@ -104,6 +104,14 @@ pub enum AdapterError {
         operation: String,
         detail: String,
     },
+    /// The call landed, and the inverse recorded before dispatch cannot be
+    /// built. The pending row becomes a Pivot. A Jira create with no
+    /// transition into Done is this case.
+    InverseUnavailable {
+        adapter_id: String,
+        operation: String,
+        detail: String,
+    },
 }
 
 /// Provider-agnostic intent the runtime is about to dispatch.

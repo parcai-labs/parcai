@@ -461,7 +461,7 @@ const JIRA_ROLLBACK_LABEL: &str = "parcai-rolled-back";
 /// Arguments for `transitionJiraIssue`. The issue key comes from the create
 /// response. The transition id is the first one whose destination status
 /// category is `done`. The label rides on that same call. A workflow with
-/// no Done-category transition records no undo.
+/// no Done-category transition settles the pending row as a Pivot.
 fn jira_close_arguments(
     client: &impl UpstreamClient,
     adapter_id: &str,
@@ -488,9 +488,11 @@ fn jira_close_arguments(
     let body = provider_body(adapter_id, &listed)
         .map_err(|error| unresolved(&format!("jira transitions could not be read: {error:?}")))?;
     let Some(transition_id) = done_transition_id(&body) else {
-        return Err(unresolved(
-            "jira issue has no transition into the Done category",
-        ));
+        return Err(AdapterError::InverseUnavailable {
+            adapter_id: adapter_id.into(),
+            operation: "createJiraIssue".into(),
+            detail: "jira issue has no transition into the Done category".into(),
+        });
     };
     Ok(json!({
         "cloudId": cloud,

@@ -12,8 +12,9 @@ use std::time::Duration;
 use parcai::{
     canonical_json, dispatch, stamp_standard_http_headers, ActionTarget, AdapterError, AttemptKind,
     CompensationHandle, CompensationLog, CompensationStatus, DbError, DispatchEnvelope,
-    DuplicateMatch, FilamentId, OperatorResolution, ParcaiDb, PendingCompensation, PolicyOutcome,
-    ProbeOutcome, ProbeResult, ResourceAdapter, StepId, StepInsert, StepStatus, VerifiedEnvelope,
+    DuplicateMatch, FilamentId, IrreversibleCompensation, OperatorResolution, ParcaiDb,
+    PendingCompensation, PolicyOutcome, ProbeOutcome, ProbeResult, ResourceAdapter, StepId,
+    StepInsert, StepStatus, VerifiedEnvelope,
 };
 use serde_json::{json, Value};
 
@@ -1251,6 +1252,72 @@ fn resolve_closes_only_a_pending_step() {
 
     drop(log);
     fs::remove_dir_all(temp_dir).unwrap();
+}
+
+#[test]
+fn a_pending_jira_undo_with_no_done_transition_settles_as_a_pivot() {
+    // Tombstone Undo: a Jira create whose workflow has no move into Done
+    // cannot be closed. The row starts pending, because the issue does not
+    // exist yet. Setup: one committed step and its pending close. Success:
+    // settling that row makes it irreversible, and the unwind walk sees the
+    // Pivot. A second settle of the same mark is a no-op.
+    let dir = std::env::temp_dir().join(format!("parcai_jira_pivot_{}", uuid::Uuid::now_v7()));
+    fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("parcai.db");
+    let filament_id = FilamentId::new();
+    let args = canonical_json(r#"{"project":"PROJ"}"#).unwrap();
+    let target = ActionTarget {
+        adapter_id: "mcp.atlassian.com",
+        operation: "createJiraIssue",
+        args: &args,
+        resource_urn: "jira:PROJ",
+    };
+    let mut log = ParcaiDb::open(&db_path).unwrap();
+    log.ensure_filament(filament_id, "cred", None, None)
+        .unwrap();
+    log.record_pending_step(
+        StepInsert {
+            filament_id,
+            step_id: StepId::FIRST,
+            credential_id: "cred",
+            target: &target,
+            idempotency_token: "tok-jira-open",
+            action_hash: "hash-jira",
+            policy_reason: None,
+            duplicate_of: None,
+        },
+        PolicyOutcome::Allowed,
+    )
+    .unwrap();
+    log.record_pending(&PendingCompensation {
+        action_token: "tok-jira-open".into(),
+        adapter_id: "mcp.atlassian.com".into(),
+        operation: "createJiraIssue".into(),
+        resource_ref: "jira:PROJ".into(),
+        inverse_operation: "transitionJiraIssue".into(),
+        payload: json!({}),
+    })
+    .unwrap();
+    log.commit_step(filament_id, StepId::FIRST, &json!({"key": "PROJ-2"}))
+        .unwrap();
+    let mark = IrreversibleCompensation {
+        action_token: "tok-jira-open".into(),
+        adapter_id: "mcp.atlassian.com".into(),
+        operation: "createJiraIssue".into(),
+        resource_ref: "jira:PROJ".into(),
+    };
+    log.settle_irreversible(&mark).unwrap();
+    log.settle_irreversible(&mark).unwrap();
+    let rows = log.unwind_rows(filament_id, None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "IRREVERSIBLE");
+    assert!(rows[0].handle.is_none());
+    drop(log);
+    assert_eq!(
+        compensation_status(&db_path, filament_id, "tok-jira-open"),
+        "IRREVERSIBLE"
+    );
+    fs::remove_dir_all(dir).unwrap();
 }
 
 fn compensation_status(database: &std::path::Path, filament_id: FilamentId, token: &str) -> String {
