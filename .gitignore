@@ -1,10 +1,37 @@
-/target
+# Cargo build output
+target/
 **/*.rs.bk
+
+# Python
 __pycache__/
 *.pyc
 .venv/
-.env
-demos/vanilla/runs/
 *.egg-info/
 .pytest_cache/
 .langgraph_api/
+
+# Secrets. .env.example stays tracked.
+.env
+.env.*
+!.env.example
+!**/.env.example
+client_secret.json
+*credentials*.json
+*.pem
+
+# Local runtime state. PARCAI_DB is the registry; each filament is
+# filaments/<filament_id>.db beside it, with SQLite WAL sidecars.
+# There is no AGENT_RUNTIME_DIR; these are the files a local run leaves.
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+filaments/
+unwind-*.json
+unwind-*.log
+
+# Vanilla demo runs
+demos/vanilla/runs/
